@@ -9,9 +9,12 @@ from renderer.fill_tables.fill_equipment_3_1 import fill_equipment_3_1
 from renderer.fill_tables.fill_calc_4_1 import fill_calc_4_1
 from renderer.fill_tables.fill_ferp_4_2 import fill_table_ferp_4_2 as fill_ferp_4_2
 from renderer.fill_tables.fill_cable_sections import fill_cable_tracks
-from renderer.fill_tables.fill_checklist import fill_checklist
+#from renderer.fill_tables.fill_checklist import fill_checklist
 from renderer.json_fixer import load_fixed_json
 from renderer.postprocess import update_fields_and_save_pdf
+from renderer.fill_tables.fill_cable_journal_basic import fill_cable_journal_basic
+from renderer.fill_tables.fill_optical_fibers import fill_optical_fibers
+
 
 
 def render_pnr_for_object(object_dir: Path):
@@ -38,13 +41,15 @@ def render_pnr_for_object(object_dir: Path):
     fill_calc_4_1(doc, data)
     fill_ferp_4_2(doc, data)
     fill_cable_tracks(doc, data)
-    fill_checklist(doc, data)
+    #fill_checklist(doc, data)
+    fill_optical_fibers(doc, data)
+    fill_cable_journal_basic(doc, data)
 
     # ---------------------------------------
     # 3) итоговый DOCX
     # ---------------------------------------
     folder_name = object_dir.name
-    out_path = object_dir / f"{folder_name}-ПНР.docx"
+    out_path = object_dir / f"{folder_name}-ПНР4.docx"
     doc.save(out_path)
 
     print(f"[OK] PNR DOCX saved → {out_path}")

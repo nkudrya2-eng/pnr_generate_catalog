@@ -59,5 +59,5 @@ def build_context(data: Dict[str, Any]) -> Dict[str, Any]:
     # === ОТЛАДКА ===
     # Раскомментируйте строку ниже, чтобы увидеть все доступные ключи в консоли
     # print("KEYS:", list(ctx.keys()))
-    print(list(ctx.keys()))
+    #print(list(ctx.keys()))
     return ctx

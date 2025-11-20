@@ -1,55 +1,57 @@
-# renderer/fill_tables/fill_checklist.py
+# renderer/fill_tables/fill_cable_journal.py
 from typing import Dict, Any
 from docx import Document
 
 from renderer.table_utils import find_table_by_headers, clear_table_body, set_cell
 
 
-def fill_checklist(doc: Document, data: Dict[str, Any]) -> None:
+def fill_cable_journal(doc: Document, data: Dict[str, Any]) -> None:
     """
-    Заполняет таблицу Приложения (чек-лист испытаний)
-    Заполняем:
-    - № (порядковый номер)
-    - Канал (ID) = trace_id
-
-    Остальные столбцы оставляем пустыми.
+    Заполняет таблицу кабельного журнала (итоги тестирования линий).
+    Колонки:
+    № линии (по кабельному журналу)
+    Длина
+    Обобщенный результат тестирования
+    Примечание
     """
 
-    # используем таблицу cable_journal как источник каналов
     rows = (data.get("tables", {}) or {}).get("cable_journal") or []
 
     tbl = find_table_by_headers(
         doc,
         [
-            "№",
-            "Канал (ID)",
-            "СКС целостность (Pass/Fail)",
-            "Проверка Iperf",
-            "Ping",
-            "В выборке iPerf (☐)",      # TCP ≥ 960
-            "TCP ≥90%Мбит/с",    # UDP loss
-            "UDP Loss ≤0,5%",  # UDP jitter
-            "Итог (OK/Fail)"
+            "идентификатор линии",
+            "Длина",
+            "Обобщенный результат",
+            "Примечание"
         ],
-        min_match=3,
+        min_match=2,
     )
 
     if not tbl:
-        print("[WARN] Таблица чек-листа (Приложение) не найдена.")
+        print("[WARN] Таблица кабельного журнала не найдена.")
         return
 
+    # Удаляем ВСЕ строки кроме первой
     clear_table_body(tbl)
 
     for i, r in enumerate(rows, start=1):
-        cells = tbl.add_row().cells
+        row = tbl.add_row().cells
 
-        # 0 — №
-        set_cell(cells[0], i)
+        # № линии (порядковый номер)
+        set_cell(row[0], i)
 
-        # 1 — Канал (ID)
-        set_cell(cells[1], r.get("trace_id", ""))
+        # идентификатор линии (trace_id)
+        set_cell(row[1], r.get("trace_id", ""))
 
-        # Остальное ЛУЧШЕ оставить пустым
-        # но структура таблицы неизменна
-        for col in range(2, len(cells)):
-            set_cell(cells[col], "")
+        # длина
+        length = r.get("length_m", "")
+        set_cell(row[2], str(length))
+
+        # обобщенный результат
+        result = r.get("result", "")
+        set_cell(row[3], result)
+
+        # примечание
+        notes = r.get("notes", "")
+        set_cell(row[4], notes)

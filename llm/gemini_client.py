@@ -21,7 +21,7 @@ class GeminiLLM(LLMClient):
 
         # 3. Передаем параметры при создании модели
         self.model = genai.GenerativeModel(
-            model_name=model,
+            model_name="gemini-2.5-flash",
             generation_config=generation_config,
             system_instruction=system_instruction,
             # safety_settings=... # можно также настроить безопасность

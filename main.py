@@ -7,7 +7,7 @@ from extractor.excel import ExcelTextExtractor
 from extractor.json_utils import JsonFinder
 from prompt.builder import PromptBuilder
 from llm.factory import create_llm
-
+from renderer.render_pnr import render_pnr_for_object
 import time
 import json
 
@@ -71,6 +71,8 @@ def main():
         if extracted:
             (out_dir / "validated.json").write_text(extracted, encoding="utf-8")
             print("✓ JSON получен")
+            print(f"→ Генерация ПНР для {out_dir.name}...")
+            render_pnr_for_object(out_dir)
         else:
             (out_dir / "raw_response.txt").write_text(raw_response, encoding="utf-8")
             print("⚠ JSON не найден")
@@ -79,10 +81,11 @@ def main():
         if cfg.per_file_delay_sec > 0:
             for i in range(cfg.per_file_delay_sec, 0, -1):
                 print(f"\rПауза {i} сек...", end="", flush=True)
-                time.sleep(1)
+                time.sleep(300)
             print()
 
     logger.info("Готово.")
+
 
 
 if __name__ == "__main__":

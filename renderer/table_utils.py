@@ -1,21 +1,40 @@
 # renderer/table_utils.py
-from typing import List
+from typing import List, Any
 from docx import Document
 
 
 def find_table_by_headers(doc: Document, headers: List[str], min_match: int = 2):
+    """
+    Улучшенный поиск таблиц:
+    - анализирует первые 3 строки
+    - ищет ключевые слова в любой ячейке
+    - работает с переносами строк и объединёнными ячейками
+    - позволяет находить таблицы с многострочными заголовками (как оптика)
+    """
+
     for tbl in doc.tables:
         if not tbl.rows:
             continue
 
-        row0 = tbl.rows[0]
-        texts = [c.text.strip().lower() for c in row0.cells]
-        score = sum(1 for h in headers if h.lower() in texts)
+        # собираем текст первых 3 строк таблицы
+        collected = []
+        for r in tbl.rows[:3]:
+            for c in r.cells:
+                txt = c.text.replace("\n", " ").strip().lower()
+                if txt:
+                    collected.append(txt)
+
+        # создаём единый текстовый массив для поиска
+        joined = " | ".join(collected)
+
+        # считаем совпадения ключевых слов
+        score = sum(1 for h in headers if h.lower() in joined)
 
         if score >= min_match:
             return tbl
 
     return None
+
 
 
 def clear_table_body(tbl):
