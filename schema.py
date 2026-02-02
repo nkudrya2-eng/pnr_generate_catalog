@@ -61,7 +61,7 @@ JSON_SCHEMA = {
                         "access_control", "computer", "ntp-clock", "vms_server", "license", "camera", "nvr", "dvr",
                         "arm_workstation", "video_wall", "outdoor_cabinet", "media_converter", "wireless_ap", "storage"
                     ]),
-                    "priority": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "priority": {"type": "integer", "minimum": 1, "maximum": 40},
                     "vendor": {"type": "string"},
                     "name": {"type": "string", "minLength": 1},
                     "model_or_code": {"type": "string"},

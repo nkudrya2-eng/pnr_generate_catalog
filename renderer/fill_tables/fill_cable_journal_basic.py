@@ -1,4 +1,4 @@
-from typing import Dict, Any
+from typing import Dict, Any, List
 from docx import Document
 from loguru import logger
 
@@ -6,79 +6,85 @@ from renderer.table_utils import find_table_by_headers, clear_table_body, set_ce
 from renderer.utils_optical import is_optical
 
 
+def extract_non_optical_entries(journal_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Возвращает только НЕ-оптические строки кабельного журнала.
+    """
+    non_optical = []
+    for entry in journal_rows:
+        if not is_optical(entry):
+            non_optical.append(entry)
+    return non_optical
+
+
+def append_non_optical_row(table, index: int, entry: Dict[str, Any]) -> None:
+    """
+    Добавляет в таблицу одну строку НЕ-оптической линии.
+    Структура столбцов:
+        0: №
+        1: Идентификатор
+        2: Длина
+        3: Результат
+        4: Примечание
+    """
+    cells = table.add_row().cells
+
+    trace_id = entry.get("trace_id", "")
+    length_m = entry.get("length_m", "")
+    result = entry.get("result", "")
+    notes = entry.get("notes", "")
+
+    set_cell(cells[0], index)
+    set_cell(cells[1], str(trace_id))
+    set_cell(cells[2], str(length_m))
+    set_cell(cells[3], result or "-")
+    set_cell(cells[4], notes or "-")
+
+
 def fill_cable_journal_basic(doc: Document, data: Dict[str, Any]) -> None:
     """
-    Заполняет таблицу НЕ оптических линий.
-    Колонки в шаблоне:
-        0: № линии по кабельному журналу, идентификатор
-        1: Длина
-        2: Обобщенный результат тестирования
-        3: Примечание
+    Заполняет таблицу НЕ оптических линий кабельного журнала.
+    Ожидаемые колонки:
+        0: № линии
+        1: Идентификатор
+        2: Длина, м
+        3: Обобщенный результат тестирования
+        4: Примечание
     """
-
     logger.info("=== [CABLE JOURNAL] Заполнение таблицы НЕ-оптики ===")
 
-    rows = (data.get("tables", {}) or {}).get("cable_journal") or []
+    # 1. Получаем исходные строки
+    journal_rows = (data.get("tables", {}) or {}).get("cable_journal") or []
+    logger.debug(f"Всего строк в cable_journal: {len(journal_rows)}")
 
-    logger.debug(f"Всего строк в cable_journal: {len(rows)}")
-    for r in rows:
-        logger.debug(f"[ROW] {r}")
+    # 2. Фильтруем НЕ-оптические линии
+    non_optical_entries = extract_non_optical_entries(journal_rows)
+    logger.info(f"Найдено НЕ оптических строк: {len(non_optical_entries)}")
 
-    # фильтрация — исключаем оптику
-    non_optical = []
-    for r in rows:
-        if not is_optical(r):
-            logger.debug(f"[NON-OPTICAL] trace_id={r.get('trace_id')} | type={r.get('cable_type')}")
-            non_optical.append(r)
-        else:
-            logger.debug(f"[SKIP OPTICAL] trace_id={r.get('trace_id')}")
+    if not non_optical_entries:
+        logger.warning("Нет данных для заполнения НЕ-оптической таблицы.")
+        return
 
-    logger.info(f"Найдено НЕ оптических строк: {len(non_optical)}")
-
-    # ищем таблицу
-    tbl = find_table_by_headers(
+    # 3. Ищем таблицу в документе
+    table = find_table_by_headers(
         doc,
         ["№", "идентификатор", "длина", "результ", "примеч"],
         min_match=5,
     )
 
-    if not tbl:
+    if not table:
         logger.warning("Таблица не-оптики НЕ найдена в шаблоне!")
         return
 
-    logger.success(f"Таблица не-оптики найдена. Столбцов = {len(tbl.rows[0].cells)}")
+    logger.success(f"Таблица не-оптики найдена. Столбцов: {len(table.rows[0].cells)}")
 
-    # очищаем старые строки
-    clear_table_body(tbl)
-    logger.debug("Очистка тела таблицы выполнена.")
+    # 4. Очищаем содержимое таблицы (кроме заголовка)
+    clear_table_body(table)
+    logger.debug("Тело таблицы очищено.")
 
-    inserted = 0
+    # 5. Заполняем строки
+    for index, entry in enumerate(non_optical_entries, start=1):
+        append_non_optical_row(table, index, entry)
 
-    for i, r in enumerate(non_optical, start=1):
-        cells = tbl.add_row().cells
-
-        trace_id = r.get("trace_id", "")
-        length = r.get("length_m", "")
-        result = r.get("result", "")
-        notes = r.get("notes", "")
-
-        # logger.debug(
-        #     f"[INSERT #{i}] trace_id={trace_id}, length={length}, result={result}, notes={notes}"
-        # )
-
-        # 1. № + идентификатор
-        set_cell(cells[0], i)
-        set_cell(cells[1], str(trace_id))
-        # 2. Длина
-        set_cell(cells[2], str(length))
-
-        # 3. Результат
-        set_cell(cells[3], result or "-")
-
-        # 4. Примечание
-        set_cell(cells[4], notes or "-")
-
-        inserted += 1
-
-    logger.success(f"Вставлено строк не-оптики: {inserted}")
+    logger.success(f"Вставлено строк не-оптики: {len(non_optical_entries)}")
     logger.info("=== [CABLE JOURNAL] Готово ===")

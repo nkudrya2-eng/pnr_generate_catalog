@@ -1,6 +1,6 @@
 # llm/factory.py
 from .ollama_client import OllamaLLM
-from .gemini_client import GeminiLLM
+from .gemini_client_2 import GeminiLLM
 from .openrouter_client import OpenRouterLLM
 
 
@@ -15,9 +15,14 @@ def create_llm(cfg):
         )
 
     if cfg.service == "gemini":
+        keys = cfg.gemini_api_keys
+
+        if not keys:
+            raise ValueError("Gemini selected but no API keys provided")
+
         return GeminiLLM(
             model=cfg.gemini_model,
-            api_key=cfg.gemini_api_key
+            api_keys=keys,
         )
 
     # DEFAULT → OpenRouter

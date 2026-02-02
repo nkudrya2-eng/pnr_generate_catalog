@@ -13,32 +13,40 @@ def fill_cable_journal(doc: Document, data: Dict[str, Any]) -> None:
     Длина
     Обобщенный результат тестирования
     Примечание
+
+    Заполняются только те строки, где is_scs_line == True.
     """
 
-    rows = (data.get("tables", {}) or {}).get("cable_journal") or []
+    # Исходный массив линий
+    all_rows = (data.get("tables", {}) or {}).get("cable_sections") or []
+
+    # Фильтрация: оставляем только линии СКС (is_scs_line == True)
+    rows = [r for r in all_rows if r.get("is_scs_line")]
 
     tbl = find_table_by_headers(
         doc,
         [
+            "№ линии по кабельному журналу",
             "идентификатор линии",
             "Длина",
-            "Обобщенный результат",
+            "Обобщенный результат тестирования (соответствует/не соответствует)",
             "Примечание"
         ],
-        min_match=2,
+        min_match=3,
     )
+    print("Таблица кабельного журнала найдена.")
 
     if not tbl:
         print("[WARN] Таблица кабельного журнала не найдена.")
         return
 
-    # Удаляем ВСЕ строки кроме первой
+    # Удаляем ВСЕ строки, кроме первой (заголовка)
     clear_table_body(tbl)
 
     for i, r in enumerate(rows, start=1):
         row = tbl.add_row().cells
 
-        # № линии (порядковый номер)
+        # № линии (порядковый номер среди СКС-линий)
         set_cell(row[0], i)
 
         # идентификатор линии (trace_id)
@@ -52,6 +60,6 @@ def fill_cable_journal(doc: Document, data: Dict[str, Any]) -> None:
         result = r.get("result", "")
         set_cell(row[3], result)
 
-        # примечание
-        notes = r.get("notes", "")
-        set_cell(row[4], notes)
+        # примечание (пока всегда пустое, но место зарезервировано)
+        # notes = r.get("notes", "")
+        set_cell(row[4], "")

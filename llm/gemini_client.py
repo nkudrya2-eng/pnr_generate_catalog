@@ -11,9 +11,9 @@ class GeminiLLM(LLMClient):
 
         # 1. Задаем конфигурацию для генерации
         generation_config = {
-            "temperature": 0.2,
-            # Можно добавить и другие параметры, например:
-            # "max_output_tokens": 2048,
+            "temperature": 0.1,
+            # Включаем JSON mode на уровне API (работает в Gemini 1.5+)
+            "response_mime_type": "application/json",
         }
 
         # 2. Задаем системную инструкцию (роль)

@@ -53,14 +53,14 @@ def fill_optical_fibers(doc: Document, data: Dict[str, Any]) -> None:
 
     # отладка содержимого
     print(f"[DBG] Всего строк в cable_sections: {len(rows)}")
-    for r in rows:
-        print("[DBG] SECTION:", r)
+    # for r in rows:
+    #     print("[DBG] SECTION:", r)
 
     # фильтруем только оптические кабели
     optical_rows = []
     for r in rows:
         if is_optical(r):
-            print(f"[DBG] -> ОПТИКА: id={r.get('id')} | cable_type={r.get('cable_type')} | rationale={r.get('rationale')}")
+            #print(f"[DBG] -> ОПТИКА: id={r.get('id')} | cable_type={r.get('cable_type')} | rationale={r.get('rationale')}")
             optical_rows.append(r)
 
     print(f"[DBG] Оптических строк найдено: {len(optical_rows)}")
@@ -93,7 +93,7 @@ def fill_optical_fibers(doc: Document, data: Dict[str, Any]) -> None:
         length_m = r.get("length_m")
         result = r.get("result", "-") if "result" in r else "-"
         trace_id = r.get("trace_id", "")
-        print(f"[DBG] Вставка строки #{i}: length_m={length_m}, result={result}")
+        #print(f"[DBG] Вставка строки #{i}: length_m={length_m}, result={result}")
 
         # 0 — № ОВ
         set_cell(cells[0], f"{i}.  {trace_id}" if trace_id else f"{i}.")

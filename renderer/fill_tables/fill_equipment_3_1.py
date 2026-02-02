@@ -7,11 +7,10 @@ from renderer.table_utils import find_table_by_headers, _set_cell_text_no_first_
 
 def fill_equipment_3_1(doc: Document, data: Dict[str, Any]) -> None:
     rows = (data.get("tables", {}) or {}).get("equipment_3_1") or []
-
     tbl = find_table_by_headers(
         doc,
-        ['№', 'Наименование', 'Тип/Модель', 'Виды работ'],  # подправь под свой шаблон!
-        min_match=2
+        ['№', 'Наименование', 'Тип/марка', 'Работы'],  # подправь под свой шаблон!
+        min_match=3
     )
 
     if not tbl:

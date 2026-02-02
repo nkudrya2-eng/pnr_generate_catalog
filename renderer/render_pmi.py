@@ -10,10 +10,11 @@ from renderer.replacements import replace_placeholders
 from renderer.fill_tables.fill_equipment_3_1 import fill_equipment_3_1
 from renderer.fill_tables.fill_calc_4_1 import fill_calc_4_1
 from renderer.fill_tables.fill_ferp_4_2 import fill_table_ferp_4_2 as fill_ferp_4_2
-from renderer.fill_tables.fill_cable_sections import fill_cable_sections
+from renderer.fill_tables.fill_cable_sections import fill_cable_tracks
 
 
-def render_pnr_for_object(object_dir: Path):
+
+def render_pmi_for_object(object_dir: Path):
     """
     object_dir = Output/<имя файла>
     внутри лежит validated.json
@@ -37,7 +38,7 @@ def render_pnr_for_object(object_dir: Path):
     fill_equipment_3_1(doc, data)
     fill_calc_4_1(doc, data)
     fill_ferp_4_2(doc, data)
-    fill_cable_sections(doc, data)
+    fill_cable_tracks(doc, data)
 
     # output path
     out_path = object_dir / config.pnr_output_name

@@ -24,7 +24,7 @@ def fill_cable_tracks(doc: Document, data: Dict[str, Any]) -> None:
             "Кабель",
             "Примечание"
         ],
-        min_match=3
+        min_match=5
     )
 
     if not tbl:

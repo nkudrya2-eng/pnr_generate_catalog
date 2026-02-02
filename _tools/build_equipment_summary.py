@@ -59,7 +59,7 @@ def main():
         if not object_dir.is_dir():
             continue
 
-        json_path = object_dir / "validated.json"
+        json_path = object_dir / "validated_merged.json"
         if not json_path.exists():
             continue
 
