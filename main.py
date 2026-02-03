@@ -1,10 +1,12 @@
 # main.py
 from __future__ import annotations
 
+"""Entry point for XLSX -> JSON -> PNR generation pipeline."""
+
 import json
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Mapping, Optional, Tuple
 
 from loguru import logger
 
@@ -21,6 +23,7 @@ VALIDATED_JSON_NAME = "validated.json"
 
 
 def countdown(seconds: int, label: str) -> None:
+    """Simple console countdown to throttle/sequence processing."""
     if seconds <= 0:
         return
     for i in range(seconds, 0, -1):
@@ -29,7 +32,8 @@ def countdown(seconds: int, label: str) -> None:
     print()
 
 
-def collect_full_text(sheets: Dict[str, list[str]]) -> str:
+def collect_full_text(sheets: Mapping[str, list[str]]) -> str:
+    """Flattens extracted sheet text into a single promptable string."""
     lines: list[str] = []
     for sheet_name, sheet_lines in sheets.items():
         lines.append(f"=== Лист: {sheet_name} ===")
@@ -38,7 +42,8 @@ def collect_full_text(sheets: Dict[str, list[str]]) -> str:
     return "\n".join(lines)
 
 
-def save_extraction_artifacts(out_dir: Path, full_text: str, sheets: Dict[str, Any]) -> None:
+def save_extraction_artifacts(out_dir: Path, full_text: str, sheets: Mapping[str, list[str]]) -> None:
+    """Stores raw extraction outputs for debugging and reuse."""
     (out_dir / "full_text.txt").write_text(full_text, encoding="utf-8")
     (out_dir / "full_text.json").write_text(
         json.dumps(sheets, ensure_ascii=False, indent=2),
@@ -47,13 +52,16 @@ def save_extraction_artifacts(out_dir: Path, full_text: str, sheets: Dict[str, A
 
 
 def try_parse_json(text: str) -> Tuple[Optional[dict], Optional[str]]:
-    """
-    Возвращает (obj, error). Если не распарсилось — obj=None и error=str.
-    """
+    """Возвращает (obj, error). Если не распарсилось — obj=None и error=str."""
     try:
         return json.loads(text), None
     except json.JSONDecodeError as e:
         return None, f"{e.msg} at line {e.lineno}, col {e.colno} (char {e.pos})"
+
+
+def write_json(path: Path, obj: object) -> None:
+    """Writes JSON with UTF-8 and indentation."""
+    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def normalize_and_write_json(out_path: Path, json_text: str, *, debug_dump_path: Optional[Path] = None) -> bool:
@@ -63,7 +71,7 @@ def normalize_and_write_json(out_path: Path, json_text: str, *, debug_dump_path:
     """
     obj, err = try_parse_json(json_text)
     if obj is not None:
-        out_path.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json(out_path, obj)
         return True
 
     # попытка "починить" — вдруг внутри есть несколько блоков, кодфенсы и т.п.
@@ -71,7 +79,7 @@ def normalize_and_write_json(out_path: Path, json_text: str, *, debug_dump_path:
     if extracted and extracted != json_text:
         obj2, err2 = try_parse_json(extracted)
         if obj2 is not None:
-            out_path.write_text(json.dumps(obj2, ensure_ascii=False, indent=2), encoding="utf-8")
+            write_json(out_path, obj2)
             return True
         err = err2 or err
 
@@ -94,6 +102,7 @@ def generate_validated_json_via_llm(
     full_text: str,
     source_filename: str,
 ) -> Optional[Path]:
+    """Requests JSON from LLM, validates, and saves it to validated.json."""
     prompt = prompt_builder.build(full_text, source_filename)
     (out_dir / "used_prompt.txt").write_text(prompt, encoding="utf-8")
 
@@ -120,6 +129,7 @@ def generate_validated_json_via_llm(
 
 
 def get_existing_validated_json(out_dir: Path) -> Optional[Path]:
+    """Loads existing validated.json and tries to recover if it is malformed."""
     validated_path = out_dir / VALIDATED_JSON_NAME
     if not validated_path.exists():
         logger.warning("use_llm=False, но validated.json отсутствует — пропуск")
@@ -152,6 +162,7 @@ def get_existing_validated_json(out_dir: Path) -> Optional[Path]:
 
 
 def merge_cables_if_present(validated_path: Path, out_dir: Path) -> bool:
+    """Merges cables_parsed.json into validated.json when present."""
     cables_path = out_dir / CABLES_JSON_NAME
     if not cables_path.exists():
         logger.warning(f"⚠ {CABLES_JSON_NAME} не найден — слияние пропущено")
@@ -184,8 +195,6 @@ def merge_cables_if_present(validated_path: Path, out_dir: Path) -> bool:
         logger.exception("❌ Ошибка слияния JSON")
         return False
 
-
-
 def process_xlsx_file(
     cfg: Config,
     xlsx_path: Path,
@@ -193,6 +202,7 @@ def process_xlsx_file(
     prompt_builder: PromptBuilder,
     llm,
 ) -> None:
+    """Processes a single XLSX into validated JSON and rendered documents."""
     logger.info(f"--- Обработка {xlsx_path.name} ---")
 
     out_dir = cfg.output_dir / xlsx_path.stem
@@ -232,6 +242,7 @@ def process_xlsx_file(
 
 
 def main() -> None:
+    """Main batch runner for XLSX files in cfg.base_dir."""
     cfg = Config.load()
 
     cfg.output_dir.mkdir(parents=True, exist_ok=True)

@@ -1,3 +1,5 @@
+"""Legacy processing pipeline (kept for reference, not used by main.py)."""
+
 from pathlib import Path
 from extractor.excel import ExcelTextExtractor
 from extractor.json_finder import JsonExtractor
@@ -5,6 +7,7 @@ from prompt.builder import PromptBuilder
 from llm.factory import create_llm_client
 
 class ExcelProcessor:
+    """Minimal XLSX -> LLM -> validated.json pipeline."""
 
     def __init__(self, config):
         self.c = config

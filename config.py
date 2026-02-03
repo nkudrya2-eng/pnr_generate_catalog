@@ -1,4 +1,4 @@
-# config.py
+"""Project configuration for paths, LLM providers, and runtime toggles."""
 from dataclasses import dataclass
 from pathlib import Path
 import json
@@ -43,6 +43,7 @@ class Config:
 
     @staticmethod
     def load():
+        """Loads a static config. Adjust values here for your environment."""
         base = Path(r"c:/temp/2")
 
         return Config(
@@ -55,7 +56,7 @@ class Config:
             # ----------- LLM: основной выбор -----------
             service="gemini",      # openrouter / ollama / gemini
             #model="gemini-2.5-flash",
-            model="gemini-3-flash",
+            model="gemini-flash-latest",
             # service="ollama",  # Используем только Ollama
             # model="qwen3-pnr",
             # ----------- OLLAMA CLOUD -----------
@@ -72,7 +73,7 @@ class Config:
                 "AIzaSyDaKxuVoacZ3zgU1iBwEQS_RCFb01WyD0k",
                 "AIzaSyAxCF8Lg7MVsXPNsYg8BokLH1Y7cqUUyik",
             ],
-            gemini_model="gemini-2.5-flash",
+            gemini_model="gemini-2.5-pro",
 
             # ----------- OPENROUTER -----------
             openrouter_api_key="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",
@@ -89,10 +90,11 @@ class Config:
             debug_mode=True,
             initial_delay_sec=1,       # перед стартом
             per_file_delay_sec=0,    # пауза после успешного файла
-            use_llm=False
+            use_llm=True
         )
 
     def normalize(self):
+        """Normalizes gemini_api_keys from gemini_api_key if needed."""
         if self.gemini_api_keys:
             return
 

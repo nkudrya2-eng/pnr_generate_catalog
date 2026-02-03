@@ -1,3 +1,5 @@
+"""Render DOCX/PDF PNR (and optional PMI) from validated JSON."""
+
 from pathlib import Path
 from docxtpl import DocxTemplate
 from docx import Document
@@ -17,6 +19,7 @@ from renderer.fill_tables.fill_optical_fibers import fill_optical_fibers
 
 
 def render_pnr_for_object(object_dir: Path):
+    """Generates PNR/PMI documents for a single object output directory."""
     json_path = object_dir / "validated_merged.json"
     if not json_path.exists():
         json_path = object_dir / "validated.json"
