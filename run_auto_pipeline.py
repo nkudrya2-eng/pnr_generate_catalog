@@ -1,0 +1,1360 @@
+import argparse
+import json
+import random
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+from loguru import logger
+
+# --- ИМПОРТЫ ПРОЕКТА ---
+# Убедись, что пути корректны
+from config import Config
+from llm.gemini_client_2 import GeminiLLM
+from llm.ollama_client import OllamaLLM
+from llm.openrouter_client import OpenRouterLLM
+from extractor.json_utils import JsonFinder
+from extractor.excel import ExcelTextExtractor
+from _tools.enrich_rationale import enrich_rationale_for_folder
+from renderer.render_pnr import render_pnr_for_object
+from _tools.validate_merged_json import merge_files
+
+# --- КОНФИГУРАЦИЯ ПО УМОЛЧАНИЮ ---
+DEFAULT_WATCH_DIR = Path(r"c:\temp\3\pdf")
+DEFAULT_OUTPUT_BASE = Path(r"c:\temp\3\Output")
+DEFAULT_PROCESSED_DIR = Path(r"c:\temp\3\Processed")
+DEFAULT_ERROR_DIR = Path(r"c:\temp\3\Errors")
+
+# --- LLM ПО УМОЛЧАНИЮ ---
+DEFAULT_LLM_PROVIDER = "openrouter"
+DEFAULT_MODEL_EQUIPMENT = "openrouter/elephant-alpha"
+DEFAULT_MODEL_CABLES = "openrouter/elephant-alpha"
+DEFAULT_MODEL_MAIN = "openrouter/elephant-alpha"
+DEFAULT_MODEL_RATIONALE = "openrouter/elephant-alpha"
+
+# --- РУЧНЫЕ НАСТРОЙКИ ДЛЯ ЗАПУСКА ЧЕРЕЗ IDE (Run) ---
+# Если True, эти значения перезапишут аргументы CLI.
+USE_SCRIPT_RUN_SETTINGS = True
+SCRIPT_MODE = "watch"  # watch / once / file
+SCRIPT_FILES: list[str] = []  # для mode=file, например [r"c:\temp\3\pdf\input.pdf"]
+
+SCRIPT_ACTION = "full"  # full / render / skip
+SCRIPT_INTERACTIVE = False
+SCRIPT_MOVE_SOURCE_FILES = True
+SCRIPT_QUEUE_STRATEGY = "size_asc"  # name / size_asc / size_desc / mtime
+
+SCRIPT_LLM_PROVIDER = "openrouter"  # gemini / openrouter / ollama
+SCRIPT_MODEL_EQUIPMENT = "openrouter/elephant-alpha"
+SCRIPT_MODEL_CABLES = "openrouter/elephant-alpha"
+SCRIPT_MODEL_MAIN = "openrouter/elephant-alpha"
+SCRIPT_MODEL_RATIONALE = "openrouter/elephant-alpha"
+# Альтернатива (бесплатная): z-ai/glm-4.5-air:free
+
+# Запасные модели на случай лимитов/ошибок (по желанию)
+SCRIPT_FALLBACK_MODELS_EQUIPMENT: tuple[str, ...] = ("z-ai/glm-4.5-air:free",)
+SCRIPT_FALLBACK_MODELS_CABLES: tuple[str, ...] = ("z-ai/glm-4.5-air:free",)
+SCRIPT_FALLBACK_MODELS_MAIN: tuple[str, ...] = ("z-ai/glm-4.5-air:free",)
+
+# Ограничение частоты и ретраи для LLM
+SCRIPT_LLM_MIN_INTERVAL_SEC = 1.5
+SCRIPT_LLM_MAX_RETRIES_PER_MODEL = 3
+SCRIPT_LLM_BACKOFF_SEC = 3.0
+SCRIPT_LLM_BACKOFF_MULTIPLIER = 1.8
+
+
+@dataclass
+class PipelineSettings:
+    watch_dir: Path = DEFAULT_WATCH_DIR
+    output_base: Path = DEFAULT_OUTPUT_BASE
+    processed_dir: Path = DEFAULT_PROCESSED_DIR
+    error_dir: Path = DEFAULT_ERROR_DIR
+    poll_interval: int = 5
+    move_source_files: bool = True
+
+
+@dataclass
+class RunOptions:
+    action: str = "full"
+    interactive: bool = True
+    spec_pages: str | None = None
+    cable_pages: str | None = None
+    spec_sheets: str | None = None
+    cable_sheets: str | None = None
+    force_cables_regen: bool = False
+    llm_provider: str = DEFAULT_LLM_PROVIDER
+    model_equipment: str = DEFAULT_MODEL_EQUIPMENT
+    model_cables: str = DEFAULT_MODEL_CABLES
+    model_main: str = DEFAULT_MODEL_MAIN
+    model_rationale: str = DEFAULT_MODEL_RATIONALE
+    model_equipment_fallbacks: tuple[str, ...] = ()
+    model_cables_fallbacks: tuple[str, ...] = ()
+    model_main_fallbacks: tuple[str, ...] = ()
+    llm_min_interval_sec: float = 1.5
+    llm_max_retries_per_model: int = 3
+    llm_backoff_sec: float = 3.0
+    llm_backoff_multiplier: float = 1.8
+    queue_strategy: str = "name"
+
+# --- ТВОИ ПРОМПТЫ (БЕЗ ИЗМЕНЕНИЙ) ---
+PROMPT_EQUIPMENT = """
+Ты — инженер-сметчик. Твоя задача — преобразовать спецификацию в структурированный JSON для ПНР.
+
+ВХОДНЫЕ ДАННЫЕ:
+
+
+ИНСТРУКЦИЯ:
+1. Отфильтруй оборудование: оставь только то, что требует ПНР (активное, сложное).
+2. Убери мелочевку (кабели, крепеж, трубы, пассивку).
+3. Сформируй JSON строго по структуре:
+
+{{
+    "project": {{
+        "project_code": "{project_code}",
+        "project_title": "{project_title}",
+        "site_title": "{site_title}",
+        "category": "II"
+    }},
+    "equipment": [
+        {{
+            "name": "...",
+            "model_or_code": "...",
+            "quantity": 1,
+            "vendor": "...",
+            "equipment_type": "other", 
+            "priority": 10
+        }}
+    ]
+}}
+
+Не добавляй в equipment[] элементы, которые не подвергаются самостоятельным ПНР-операциям и входят в состав монтажного комплекса или кабельных трасс.
+Они не образуют отдельные строки JSON:
+
+не включать КАБЕЛЬНО-ПРОВОДНИКОВАЯ ПРОДУКЦИЯ:
+• Все виды кабелей (UTP, КПСВВ, ПВСнг, КЭВВ, силовые, сигнальные, питания) - проверяются как часть цепей/участков
+• Провода установочные, гибкие, монтажные
+- замки, и прочее
+
+не включать ТРУБОПРОВОДНАЯ АРМАТУРА И КАБЕЛЬНЫЕ ТРАССЫ:
+• Трубы ПВХ гофрированные с зондом, двустенные трубы ПНД, металлорукава
+• Кабельные каналы ПВХ, короба, лотки
+• Клипсы, скобы, сальники, сальниковые уплотнители, крепежи для труб/каналов
+
+не включать МОНТАЖНЫЕ МАТЕРИАЛЫ:
+• Кабельные стяжки, хомуты, маркеры, этикетки
+• Коннекторы, разъемы (RJ-45, SC, LC и т.п.), патч-корды, соединительные шнуры
+• Клеммники, клеммные блоки, перемычки, DIN-рейки
+• Диоды, резисторы, конденсаторы, электронные компоненты
+• Втулки, шайбы, гайки, болты, саморезы, метизы
+
+не включать КОРПУСА И КРЕПЕЖ:
+• Корпуса, панели, крышки, заглушки, кронштейны, опоры, крепления
+• Анкерные болты, анкеры, держатели, направляющие, органайзеры
+• Уголки, крепления, монтажные пластины
+
+не включать ВСПОМОГАТЕЛЬНОЕ ОБОРУДОВАНИЕ:
+• Блоки питания, если не требуют отдельной проверки по паспорту (входят в состав комплекса)
+• Программное обеспечение, лицензии (не физические устройства)
+• Инструменты, приборы для монтажа (если не подлежат испытаниям как оборудование)
+
+не включать СТАНДАРТНОЕ ЭЛЕКТРООБОРУДОВАНИЕ:
+• Автоматические выключатели, рубильники, УЗО, дифавтоматы (если проверяются как часть цепей)
+• Шины N/PE, шинные системы
+• ВРУ-панели, распределительные коробки (если не имеют собственной методики ПНР)
+
+Исключение: включать только устройства, требующие отдельных ПНР-операций - измерений, проверок, настройки, испытаний, опробования по паспорту/методике производителя.
+
+
+Верни ТОЛЬКО валидный JSON.
+"""
+
+PROMPT_CABLES = """
+Ты — эксперт по кабельным журналам.
+Твоя задача: извлечь данные о кабельных линиях из текста.
+
+ИНСТРУКЦИЯ:
+1. Найди строки, описывающие кабельные линии.
+обрати внимание на столбец "Наименование и номер кабеля по кабельному журналу или исполнительной схеме" если есть
+2. Заполни JSON.
+3. ВАЖНО ПО ТИПАМ ДАННЫХ:
+   - "length_m": ОБЯЗАТЕЛЬНО число (например 15.5, а не "15.5"). Если длины нет — ставь 0.
+   - "pairs_or_cores": ОБЯЗАТЕЛЬНО целое число.
+   - "is_scs_line" и "needs_insulation_test": ОБЯЗАТЕЛЬНО true или false (без кавычек).
+   - Все строковые поля должны быть заполнены (пустая строка "", если нет данных), но не null.
+   - если нет trace_id или start_point  пропускаем
+   
+запись кабеля обычно имеет вид
+S3.15.1.02.05 SSW.8.1.1-2 VCI.8.1.1.2.1 NTSS-OUT-FTP4-5e-LSZH(T)-BL 12 7 1 1 1 21 Ethernet
+где
+S3.15.1.02.05 - trace_id
+SSW.8.1.1-2 - start_point
+VCI.8.1.1.2.1 - end_point
+NTSS-OUT-FTP4-5e-LSZH(T)-BL - cable_mark
+12 7 1 1 1  - лишнее 
+21 - length_m (самое большое число)
+Ethernet - cable_type
+
+
+ШАБЛОН ОТВЕТА (заполни этот JSON реальными данными):
+{{
+  "tables": {{
+    "cable_journal": [
+      {{
+        "trace_id": "K1.1",
+        "start_point": "Откуда",
+        "end_point": "Куда",
+        "cable_mark": "UTP",
+        "length_m": 0.0,
+        "cable_type": "Информационный",
+        "pairs_or_cores": 0,
+        "notes": ""
+      }}
+    ],
+    "cable_sections": [
+      {{
+        "id": 1,
+        "trace_id": "K1.1",
+        "system": "СКС",
+        "cable_type": "UTP",
+        "length_m": 0.0,
+        "pairs_or_cores": 0,
+        "endpoints": "Откуда-Куда",
+        "is_scs_line": false,
+        "needs_insulation_test": false,
+        "rationale": "Обоснование"
+      }}
+    ]
+  }},
+  "summaries": {{
+    "cable_sections_totals": {{
+      "scs_lines": 0,
+      "insulation_sections": 0,
+      "link_lines": 0,
+      "video_coax_lines": 0,
+      "optical_lines": 0
+    }}
+  }}
+}}
+
+Верни ТОЛЬКО JSON. Без комментариев и markdown.
+"""
+# --- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ---
+
+def extract_text_from_pdf(pdf_path: Path, page_range=None) -> str:
+    """
+    Извлечение текста через pdfplumber.
+    page_range: список номеров страниц (0-based) для извлечения. Если None, извлекает все.
+    """
+    try:
+        import pdfplumber
+        text = ""
+        with pdfplumber.open(pdf_path) as pdf:
+            # Определяем страницы для извлечения
+            if page_range:
+                pages_to_extract = [pdf.pages[i] for i in page_range if 0 <= i < len(pdf.pages)]
+            else:
+                pages_to_extract = pdf.pages
+
+            for page in pages_to_extract:
+                page_text = page.extract_text()
+                if page_text:
+                    # Фильтрация совсем коротких строк
+                    lines = page_text.split('\n')
+                    filtered_lines = [line for line in lines if len(line.strip()) >= 4]
+                    text += "\n".join(filtered_lines) + "\n"
+        return text
+    except ImportError:
+        logger.error("pdfplumber не установлен. Выполни: pip install pdfplumber")
+        return ""
+    except Exception as e:
+        logger.error(f"Ошибка чтения PDF {pdf_path}: {e}")
+        return ""
+
+
+def get_first_page_text(pdf_path: Path) -> str:
+    try:
+        import pdfplumber
+        with pdfplumber.open(pdf_path) as pdf:
+            if len(pdf.pages) > 0:
+                return pdf.pages[0].extract_text()
+        return ""
+    except Exception:
+        return ""
+
+
+def extract_text_from_xlsx(path: Path, selected_sheets: list[str] | None = None) -> str:
+    try:
+        extractor = ExcelTextExtractor()
+        sheets = extractor.extract(path)
+        if not sheets:
+            return ""
+        return flatten_excel_sheets(sheets, selected_sheets)
+    except Exception as e:
+        logger.error(f"Ошибка чтения Excel {path}: {e}")
+        return ""
+
+
+def safe_json_loads(json_str: str, default_value=None):
+    if default_value is None:
+        default_value = {}
+    if not json_str:
+        return default_value
+    try:
+        return json.loads(json_str)
+    except json.JSONDecodeError as e:
+        logger.error(f"JSON Decode Error: {e}")
+        return default_value
+
+
+def parse_page_range(page_input: str) -> list[int]:
+    pages: list[int] = []
+    for chunk in page_input.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "-" in chunk:
+            start_p, end_p = map(int, chunk.split("-", 1))
+            if end_p < start_p:
+                raise ValueError(f"Некорректный диапазон страниц: {chunk}")
+            pages.extend(range(start_p - 1, end_p))
+        else:
+            pages.append(int(chunk) - 1)
+    return sorted(set(p for p in pages if p >= 0))
+
+
+def parse_sheet_selector(sheet_input: str) -> list[str]:
+    return [chunk.strip() for chunk in sheet_input.split(",") if chunk.strip()]
+
+
+def prompt_text(label: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    value = input(f"{label}{suffix}: ").strip()
+    return value or default
+
+
+def prompt_choice(label: str, choices: dict[str, str], default: str) -> str:
+    print("\n" + "=" * 60)
+    print(label)
+    for key, title in choices.items():
+        print(f"{key}. {title}")
+    print("=" * 60)
+    raw = input(f"Ваш выбор [{default}]: ").strip() or default
+    return raw
+
+
+def resolve_action(raw_value: str) -> str:
+    aliases = {
+        "1": "full",
+        "2": "render",
+        "3": "skip",
+        "full": "full",
+        "render": "render",
+        "skip": "skip",
+    }
+    return aliases.get(raw_value.strip().lower(), "full")
+
+
+def flatten_excel_sheets(sheets: dict[str, list[str]], selected_sheets: list[str] | None = None) -> str:
+    normalized_selection = {name.casefold(): name for name in selected_sheets or []}
+    chunks: list[str] = []
+    for sheet_name, lines in sheets.items():
+        if normalized_selection and sheet_name.casefold() not in normalized_selection:
+            continue
+        chunks.append(f"=== Лист: {sheet_name} ===")
+        chunks.extend(lines)
+        chunks.append("")
+    return "\n".join(chunks).strip()
+
+
+def split_excel_sections(sheets: dict[str, list[str]]) -> tuple[str, str, str]:
+    spec_markers = ("специф", "ведомость", "equipment", "material", "materials")
+    cable_markers = ("кабель", "cable", "соединен", "connections")
+    spec_sheet_names: list[str] = []
+    cable_sheet_names: list[str] = []
+
+    for sheet_name, lines in sheets.items():
+        haystack = f"{sheet_name}\n" + "\n".join(lines[:80])
+        haystack_lower = haystack.lower()
+        if any(marker in haystack_lower for marker in spec_markers):
+            spec_sheet_names.append(sheet_name)
+        if any(marker in haystack_lower for marker in cable_markers):
+            cable_sheet_names.append(sheet_name)
+
+    full_text = flatten_excel_sheets(sheets)
+    spec_text = flatten_excel_sheets(sheets, spec_sheet_names) if spec_sheet_names else ""
+    cable_text = flatten_excel_sheets(sheets, cable_sheet_names) if cable_sheet_names else ""
+    return full_text, spec_text, cable_text
+
+
+def get_first_excel_text(sheets: dict[str, list[str]]) -> str:
+    for sheet_name, lines in sheets.items():
+        return f"=== Лист: {sheet_name} ===\n" + "\n".join(lines[:100])
+    return ""
+
+
+def extract_smart_sections(pdf_path: Path):
+    """
+    Умный поиск с поддержкой 'битой' кодировки (Mojibake).
+    Если не находит текст напрямую, пробует перекодировать cp1252 -> cp1251.
+    """
+    try:
+        import pdfplumber
+
+        # Функция для лечения кракозябр (Êîðïóñ -> Корпус)
+        def fix_mojibake(text):
+            if not text: return ""
+            try:
+                # Пытаемся представить, что это Win-1252 и вернуть в Win-1251
+                return text.encode('cp1252').decode('cp1251')
+            except:
+                return text
+
+        # --- ЭТАП 1: СКАНИРОВАНИЕ ---
+        pages_data = []  # Храним: { 'raw': текст, 'fixed': леченый_текст, 'is_broken': флаг }
+
+        with pdfplumber.open(pdf_path) as pdf:
+            total_pages = len(pdf.pages)
+            for page in pdf.pages:
+                raw_text = (page.extract_text() or "")
+                # Пробуем починить сразу
+                fixed_text = fix_mojibake(raw_text)
+
+                # Простая эвристика: если в "леченом" тексте больше русских букв, чем в исходном - значит кодировка была битая
+                ru_chars_raw = sum(1 for c in raw_text if 'а' <= c.lower() <= 'я')
+                ru_chars_fixed = sum(1 for c in fixed_text if 'а' <= c.lower() <= 'я')
+
+                is_broken = ru_chars_fixed > ru_chars_raw and ru_chars_fixed > 10
+
+                # Для поиска используем тот вариант, где больше русских букв, или тот, что чище
+                search_text = fixed_text.lower() if is_broken else raw_text.lower()
+                # Убираем переносы для поиска фраз
+                search_text_flat = search_text.replace('\n', ' ')
+
+                pages_data.append({
+                    "text_flat": search_text_flat,  # Для поиска
+                    "is_broken": is_broken  # Маркер для извлечения
+                })
+
+        logger.info(f"Всего страниц: {total_pages}")
+
+        # Логируем, если нашли битые страницы
+        broken_count = sum(1 for p in pages_data if p['is_broken'])
+        if broken_count > 0:
+            logger.warning(f"Обнаружено {broken_count} страниц с битой кодировкой. Будет применено автоисправление.")
+
+        # --- НАСТРОЙКИ ПОИСКА ---
+        cable_keywords = ["кабельный журнал", "cable schedule"]
+        # Добавляем "perechen" и прочее на случай совсем плохой кодировки, но fix_mojibake должен спасти
+        spec_keywords = ["пецификация", "specifications"]
+
+        strict_spec_headers = [
+            "поставщик", "код продук", "код оборуд", "завод", "масса", "тип, марка",
+            "обозначение", "кол."  # Добавил более простые, так как в битых файлах часто все сложно
+        ]
+
+        forbidden_for_spec = ["эскизная схема", "схема размещения"]
+
+        def find_start_index(pages_data, keywords, is_spec=False):
+            offset = 3 if len(pages_data) > 10 else 0
+
+            for kw in keywords:
+                for i in range(offset, len(pages_data)):
+                    text = pages_data[i]["text_flat"]
+
+                    if kw in text:
+                        if is_spec:
+                            # Проверка на стоп-слова
+                            found_stop = [stop for stop in forbidden_for_spec if stop in text]
+                            if found_stop:
+                                logger.warning(
+                                    f"Стр {i + 1}: Найдено '{kw}', но есть стоп-слово '{found_stop[0]}'. Пропуск.")
+                                continue
+
+                            # Проверка колонок (смягченная для битых файлов)
+                            hits = [h for h in strict_spec_headers if h in text]
+                            # Если нашли 2+ совпадения заголовков ИЛИ 1 совпадение специфичного (Поставщик)
+                            strong_hit = any(x in hits for x in ["поставщик", "код продук", "масса"])
+
+                            if len(hits) < 2 and not strong_hit:
+                                logger.warning(f"Стр {i + 1}: Найдено '{kw}', но мало колонок {hits}. Пропуск.")
+                                continue
+
+                            logger.success(f"Стр {i + 1}: Найдено '{kw}' + колонки {hits}. БЕРЕМ!")
+
+                        return i
+            return -1
+
+        # Ищем
+        logger.info("--- Поиск Спецификации ---")
+        spec_idx = find_start_index(pages_data, spec_keywords, is_spec=True)
+
+        logger.info("--- Поиск Кабельного ---")
+        cable_idx = find_start_index(pages_data, cable_keywords, is_spec=False)
+
+        # Fallback: Если Спецификация не найдена строгим поиском, но найден Кабельный,
+        # часто Спецификация идет сразу после Кабельного или перед ним.
+        # В твоем случае (Кабельный=12, Спецификация=?)
+
+        # --- ЭТАП 2: РАСЧЕТ ДИАПАЗОНОВ ---
+        spec_range = []
+        cable_range = []
+
+        if spec_idx != -1 and cable_idx != -1:
+            if spec_idx < cable_idx:
+                spec_range = range(spec_idx, cable_idx)
+                cable_range = range(cable_idx, total_pages)
+            else:
+                cable_range = range(cable_idx, spec_idx)
+                spec_range = range(spec_idx, total_pages)
+
+        elif spec_idx != -1:
+            spec_range = range(spec_idx, total_pages)
+
+        elif cable_idx != -1:
+            # СЛУЧАЙ ИЗ ЛОГА: Нашли Кабельный (12), но не нашли Спецификацию
+            cable_range = range(cable_idx, total_pages)
+            logger.warning("Спецификация не найдена по маркерам. Ищем 'дырку' в страницах.")
+
+            # Если кабельный начался на 12 стр, а всего 19.
+            # Возможно, Спецификация была ДО кабельного? (но мы её пропустили из-за эскизов)
+            # Или ПОСЛЕ?
+
+            # Попробуем проанализировать страницы ПОСЛЕ кабельного
+            # Если Кабельный (12) идет до конца, то спецификация могла быть "внутри" или в конце.
+            # Но давай пока оставим как есть: кабельный забрал все.
+            pass
+
+        # Вывод плана
+        s_list = [i + 1 for i in spec_range]
+        c_list = [i + 1 for i in cable_range]
+        logger.info(f"📋 ПЛАН ИЗВЛЕЧЕНИЯ:")
+        logger.info(f"   Кабели:       {c_list}")
+        logger.info(f"   Спецификация: {s_list}")
+
+        # --- ЭТАП 3: ИЗВЛЕЧЕНИЕ С ЛЕЧЕНИЕМ ---
+        full_text = ""
+        spec_text = ""
+        cable_text = ""
+
+        with pdfplumber.open(pdf_path) as pdf:
+            # Full Text
+            full_chunks = []
+            for i, page in enumerate(pdf.pages):
+                txt = page.extract_text() or ""
+                if pages_data[i]["is_broken"]:
+                    txt = fix_mojibake(txt)
+                full_chunks.append(txt)
+            full_text = "\n".join(full_chunks)
+
+            # Spec Text
+            spec_chunks = []
+            for i in spec_range:
+                txt = pdf.pages[i].extract_text() or ""
+                if pages_data[i]["is_broken"]:
+                    txt = fix_mojibake(txt)
+                spec_chunks.append(txt)
+            spec_text = "\n".join(spec_chunks)
+
+            # Cable Text
+            cable_chunks = []
+            for i in cable_range:
+                txt = pdf.pages[i].extract_text() or ""
+                if pages_data[i]["is_broken"]:
+                    txt = fix_mojibake(txt)
+                cable_chunks.append(txt)
+            cable_text = "\n".join(cable_chunks)
+
+        return full_text, spec_text, cable_text
+
+    except Exception as e:
+        logger.error(f"Ошибка extract_smart_sections: {e}")
+        return "", "", ""
+
+
+def extract_section_text(full_text: str, keywords: list) -> str:
+    """Универсальная функция поиска раздела."""
+    lower_text = full_text.lower()
+    start_idx = -1
+    for kw in keywords:
+        # Ищем с конца, чтобы не цеплять оглавление
+        idx = lower_text.rfind(kw.lower())
+        if idx != -1:
+            start_idx = idx
+            break
+
+    if start_idx != -1:
+        logger.info(f"Найден раздел по ключевому слову (индекс {start_idx})")
+        return full_text[start_idx:]
+
+    logger.warning(f"Ключевые слова {keywords} не найдены, используем весь текст.")
+    return full_text
+
+
+def get_main_prompt(first_page_text, equipment_json):
+    # Пытаемся загрузить внешний файл, если его нет — заглушка
+    try:
+       base_prompt = Path("prompt_pnr_full.txt").read_text(encoding="utf-8")
+#        base_prompt = Path(r"c:\temp\3\prompt_pnr_full_ПТР_Ермак.txt").read_text(encoding="utf-8")
+
+    except FileNotFoundError:
+        logger.warning("prompt_pnr_full.txt не найден!")
+        base_prompt = "Сформируй JSON на основе данных: {rows}"
+
+    combined_text = f"""
+=== ПЕРВАЯ СТРАНИЦА ПРОЕКТА ===
+{first_page_text}
+
+=== СПИСОК ОБОРУДОВАНИЯ (ПРЕДВАРИТЕЛЬНЫЙ) ===
+{json.dumps(equipment_json, ensure_ascii=False, indent=2)}
+"""
+    return base_prompt.replace("{rows}", combined_text)
+
+
+def fix_ferp_structure(data: dict) -> dict:
+    equipment = data.get("equipment", [])
+    if not equipment:
+        return data
+
+    fixed_count = 0
+    for item in equipment:
+        ferp_list = item.get("ferp")
+        if not ferp_list:
+            continue
+
+        new_ferp_list = []
+        for entry in ferp_list:
+            if isinstance(entry, str):
+                parts = entry.split(" - ", 1)
+                code = parts[0].strip()
+                title = parts[1].strip() if len(parts) > 1 else "ПНР оборудования"
+                new_ferp_list.append({"code": code, "title": title})
+                fixed_count += 1
+            elif isinstance(entry, dict):
+                new_ferp_list.append(entry)
+
+        item["ferp"] = new_ferp_list
+
+    if fixed_count > 0:
+        logger.info(f"Исправлено {fixed_count} записей FERP.")
+    return data
+
+
+def build_project_header_from_json(data: dict, fallback_name: str) -> str:
+    project = data.get("project") if isinstance(data, dict) else {}
+    if not isinstance(project, dict):
+        project = {}
+
+    project_code = str(project.get("project_code") or fallback_name).strip()
+    project_title = str(project.get("project_title") or "").strip()
+    site_title = str(project.get("site_title") or "").strip()
+    category = str(project.get("category") or "").strip()
+
+    header_lines = [
+        f"Код проекта: {project_code}",
+        f"Название проекта: {project_title or 'Не указано'}",
+        f"Объект: {site_title or 'Не указано'}",
+    ]
+    if category:
+        header_lines.append(f"Категория: {category}")
+    return "\n".join(header_lines)
+
+
+def load_source_sections(file_path: Path) -> tuple[str, str, str, str]:
+    suffix = file_path.suffix.lower()
+
+    if suffix == ".pdf":
+        full_text, spec_text, cable_text = extract_smart_sections(file_path)
+        first_page = get_first_page_text(file_path)
+        return full_text, spec_text, cable_text, first_page
+
+    if suffix == ".xlsx":
+        extractor = ExcelTextExtractor()
+        sheets = extractor.extract(file_path)
+        full_text, spec_text, cable_text = split_excel_sections(sheets)
+        first_page = get_first_excel_text(sheets)
+        return full_text, spec_text, cable_text, first_page
+
+    if suffix == ".json":
+        raw_json = file_path.read_text(encoding="utf-8")
+        parsed_json = json.loads(raw_json)
+        first_page = build_project_header_from_json(parsed_json, file_path.stem)
+        return raw_json, raw_json, "", first_page
+
+    raise ValueError(f"Неподдерживаемый формат файла: {file_path.suffix}")
+
+
+# --- ОСНОВНАЯ ЛОГИКА ---
+
+def move_file_to(source_path: Path, destination_dir: Path):
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.move(str(source_path), str(destination_dir / source_path.name))
+    except Exception as e:
+        logger.error(f"Не удалось переместить файл {source_path.name}: {e}")
+
+
+def resolve_openrouter_model(cfg: Config, model_name: str) -> str:
+    return cfg.openrouter_models.get(model_name, model_name)
+
+
+def create_llm_client(cfg: Config, provider: str, model_name: str):
+    provider_norm = (provider or "").strip().lower()
+
+    if provider_norm == "gemini":
+        if not cfg.gemini_api_keys:
+            raise ValueError("Выбран Gemini, но gemini_api_keys пуст.")
+        return GeminiLLM(model_name, cfg.gemini_api_keys)
+
+    if provider_norm == "openrouter":
+        if not cfg.openrouter_api_key:
+            raise ValueError("Выбран OpenRouter, но openrouter_api_key пуст.")
+        real_model = resolve_openrouter_model(cfg, model_name)
+        return OpenRouterLLM(real_model, cfg.openrouter_api_key, cfg.openrouter_base_url)
+
+    if provider_norm == "ollama":
+        return OllamaLLM(cfg.ollama_host, model_name, cfg.ollama_token)
+
+    raise ValueError(f"Неподдерживаемый провайдер LLM: {provider}")
+
+
+class LLMRateLimiter:
+    def __init__(self, min_interval_sec: float):
+        self.min_interval_sec = max(0.0, float(min_interval_sec))
+        self._next_allowed_at = 0.0
+
+    def wait(self):
+        if self.min_interval_sec <= 0:
+            return
+        now = time.monotonic()
+        sleep_for = self._next_allowed_at - now
+        if sleep_for > 0:
+            logger.info(f"Rate limiter: пауза {sleep_for:.2f}s перед следующим LLM-запросом.")
+            time.sleep(sleep_for)
+        self._next_allowed_at = time.monotonic() + self.min_interval_sec
+
+
+def is_retryable_llm_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    markers = (
+        "429", "quota", "rate limit", "resource exhausted", "temporar", "timeout",
+        "503", "502", "504", "connection reset", "overloaded", "high demand",
+    )
+    return any(marker in msg for marker in markers)
+
+
+def unique_models(primary: str, fallbacks: tuple[str, ...]) -> list[str]:
+    ordered: list[str] = []
+    for model in (primary, *fallbacks):
+        cleaned = (model or "").strip()
+        if cleaned and cleaned not in ordered:
+            ordered.append(cleaned)
+    return ordered
+
+
+def generate_with_policy(
+    cfg: Config,
+    options: RunOptions,
+    limiter: LLMRateLimiter,
+    step_name: str,
+    prompt: str,
+    primary_model: str,
+    fallback_models: tuple[str, ...],
+) -> str:
+    provider = (options.llm_provider or "").strip().lower()
+    models_chain = unique_models(primary_model, fallback_models)
+    if not models_chain:
+        raise ValueError(f"{step_name}: не задана модель.")
+
+    last_error: Exception | None = None
+    retries = max(1, int(options.llm_max_retries_per_model))
+    backoff_base = max(0.0, float(options.llm_backoff_sec))
+    backoff_mult = max(1.0, float(options.llm_backoff_multiplier))
+
+    for model in models_chain:
+        for attempt in range(1, retries + 1):
+            try:
+                limiter.wait()
+                llm = create_llm_client(cfg, provider, model)
+                logger.info(f"[{step_name}] model={model}, attempt={attempt}/{retries}")
+                response = llm.generate(prompt)
+                if not response or not response.strip():
+                    raise RuntimeError(f"[{step_name}] пустой ответ модели")
+                return response
+            except Exception as exc:
+                last_error = exc
+                retryable = is_retryable_llm_error(exc) or "пустой ответ" in str(exc).lower()
+                if not retryable:
+                    logger.error(f"[{step_name}] Невосстановимая ошибка на модели {model}: {exc}")
+                    break
+                if attempt >= retries:
+                    logger.warning(f"[{step_name}] Лимит ретраев исчерпан для модели {model}: {exc}")
+                    break
+                sleep_s = backoff_base * (backoff_mult ** (attempt - 1)) + random.uniform(0, 0.6)
+                logger.warning(f"[{step_name}] Ошибка: {exc}. Повтор через {sleep_s:.2f}s")
+                time.sleep(sleep_s)
+        logger.warning(f"[{step_name}] Переключение на fallback-модель после неуспеха: {model}")
+
+    raise RuntimeError(f"[{step_name}] Все модели не дали валидный ответ. Последняя ошибка: {last_error}")
+
+
+def process_source_file(source_path: Path, settings: PipelineSettings, options: RunOptions, limiter: LLMRateLimiter):
+    logger.info(f"--- Обработка {source_path.name} ---")
+
+    project_name = source_path.stem.replace(" ", "_")
+    out_dir = settings.output_base / project_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    action = options.action
+    if options.interactive:
+        choice = prompt_choice(
+            f"ФАЙЛ: {source_path.name}\nВыберите действие:",
+            {
+                "1": "Полный цикл (LLM запросы + рендер)",
+                "2": "Только рендер (из существующих JSON)",
+                "3": "Пропустить",
+            },
+            default="1" if action == "full" else "2" if action == "render" else "3",
+        )
+        action = resolve_action(choice)
+
+    if action == "skip":
+        logger.info(f"Пропуск файла {source_path.name}")
+        return
+
+    if action == "render":
+        logger.info(f"Запуск ТОЛЬКО РЕНДЕРА для {source_path.name}")
+        try:
+            render_pnr_for_object(out_dir)
+            logger.success(f"Готово: {project_name}")
+            if settings.move_source_files:
+                move_file_to(source_path, settings.processed_dir)
+        except Exception as e:
+            logger.exception(f"Ошибка рендера: {e}")
+        return
+
+    # Если выбор 1 (или другой), продолжаем полный цикл
+
+    cfg = Config.load()
+    llm_provider = (options.llm_provider or "").strip().lower()
+    if llm_provider == "gemini" and not cfg.gemini_api_keys:
+        logger.error("Gemini API ключи не найдены.")
+        return
+    if llm_provider == "openrouter" and not cfg.openrouter_api_key:
+        logger.error("OpenRouter API ключ не найден.")
+        return
+    logger.info(
+        f"LLM provider={llm_provider}, equipment={options.model_equipment}, "
+        f"cables={options.model_cables}, main={options.model_main}"
+    )
+
+    # 1. Умное извлечение текста (в основном для спецификации)
+    logger.info(f"Чтение исходного файла ({source_path.suffix.lower()}) и разделение на секции...")
+    full_text, spec_text, auto_cable_text, source_header_text = load_source_sections(source_path)
+
+    if not full_text:
+        logger.error(f"Не удалось извлечь текст из {source_path.suffix.lower()}")
+        return
+
+    # Сохраняем для проверки (Debug)
+    (out_dir / "full_text.txt").write_text(full_text, encoding="utf-8")
+    (out_dir / "debug_spec_text.txt").write_text(spec_text, encoding="utf-8")
+
+    # 2. Обработка Спецификации (с ручным вводом страниц, если не найдена)
+    logger.info("Шаг 1: Анализ оборудования (Спецификация)...")
+
+    source_suffix = source_path.suffix.lower()
+    is_excel = source_suffix == ".xlsx"
+    is_json = source_suffix == ".json"
+    final_spec_text = spec_text
+    spec_pages_input = options.spec_pages
+    spec_sheets_input = options.spec_sheets
+
+    if is_json:
+        logger.info("Источник JSON: этап выделения оборудования через LLM пропускается.")
+        try:
+            equipment_data = json.loads(full_text)
+            (out_dir / "source_input.json").write_text(
+                json.dumps(equipment_data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except json.JSONDecodeError as e:
+            logger.error(f"Входной JSON невалиден: {e}")
+            return
+    elif not spec_text.strip():
+        logger.warning("Автоматический текст спецификации пуст!")
+        if options.interactive and not (spec_pages_input or spec_sheets_input):
+            print("\n" + "=" * 60)
+            print("Спецификация не найдена автоматически.")
+            if is_excel:
+                spec_sheets_input = prompt_text(
+                    "Укажите листы для Спецификации (например, Лист1,Спецификация) или Enter для пропуска)"
+                )
+            else:
+                spec_pages_input = prompt_text(
+                    "Укажите страницы для Спецификации (например, 2-5, 2,4,6 или Enter для пропуска)"
+                )
+            print("=" * 60 + "\n")
+
+        if is_excel and spec_sheets_input:
+            try:
+                selected_sheets = parse_sheet_selector(spec_sheets_input)
+                logger.info(f"Извлечение спецификации с листов: {spec_sheets_input}")
+                final_spec_text = extract_text_from_xlsx(source_path, selected_sheets=selected_sheets)
+                (out_dir / "debug_spec_text_manual.txt").write_text(final_spec_text, encoding="utf-8")
+            except Exception as e:
+                logger.error(f"Ошибка ввода листов спецификации: {e}. Пропуск.")
+        elif spec_pages_input:
+            try:
+                page_range = parse_page_range(spec_pages_input)
+                logger.info(f"Извлечение спецификации со страниц: {spec_pages_input}")
+                final_spec_text = extract_text_from_pdf(source_path, page_range=page_range)
+                (out_dir / "debug_spec_text_manual.txt").write_text(final_spec_text, encoding="utf-8")
+            except Exception as e:
+                logger.error(f"Ошибка ввода страниц спецификации: {e}. Пропуск.")
+
+    if not is_json:
+        if not final_spec_text.strip():
+            logger.warning("Спецификация пуста или пропущена. JSON оборудования будет пустым.")
+            equipment_data = {"equipment": []}
+        else:
+            eq_resp = generate_with_policy(
+                cfg=cfg,
+                options=options,
+                limiter=limiter,
+                step_name="equipment",
+                prompt=PROMPT_EQUIPMENT + f"\n\nТЕКСТ СПЕЦИФИКАЦИИ:\n{final_spec_text[:50000]}",
+                primary_model=options.model_equipment,
+                fallback_models=options.model_equipment_fallbacks,
+            )
+            eq_json_str = JsonFinder.extract_first_json(eq_resp)
+            equipment_data = safe_json_loads(eq_json_str, default_value={"equipment": []})
+
+    (out_dir / "equipment_raw.json").write_text(json.dumps(equipment_data, ensure_ascii=False, indent=2),
+                                                encoding="utf-8")
+    #time.sleep(300)
+
+    # 3. Обработка Кабельного журнала (с проверкой наличия файла и ручным вводом страниц)
+    logger.info("Шаг 2: Анализ кабельного журнала...")
+
+    cables_json_path = out_dir / "cables_parsed.json"
+    
+    if cables_json_path.exists() and not options.force_cables_regen:
+        logger.info(f"Файл {cables_json_path.name} уже существует. Пропускаем генерацию.")
+        # Загружаем существующие данные, чтобы убедиться, что они валидны
+        try:
+            cable_data = json.loads(cables_json_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            logger.error(f"Существующий файл {cables_json_path.name} поврежден. Будет сгенерирован заново.")
+            cables_json_path.unlink() # Удаляем битый файл
+            cable_data = None
+    else:
+        cable_data = None
+
+    if cable_data is None:
+        cable_pages_input = options.cable_pages
+        cable_sheets_input = options.cable_sheets
+        if is_json:
+            logger.info("Источник JSON не содержит авто-источник кабельного журнала. Будет использован только существующий cables_parsed.json.")
+            final_cable_text = ""
+        elif options.interactive and not (cable_pages_input or cable_sheets_input):
+            print("\n" + "=" * 60)
+            print(f"Обработка файла: {source_path.name}")
+            print("Будет использован авто-поиск, если страницы не указать вручную.")
+            if is_excel:
+                cable_sheets_input = prompt_text(
+                    "Укажите листы для Кабельного журнала (например, Кабели,Sheet2) или Enter для авто-поиска)"
+                )
+            else:
+                cable_pages_input = prompt_text(
+                    "Укажите страницы для Кабельного журнала (например, 12-15, 12,14 или Enter для авто-поиска)"
+                )
+            print("=" * 60 + "\n")
+
+        if not is_json:
+            final_cable_text = ""
+
+        if is_excel and cable_sheets_input:
+            try:
+                selected_sheets = parse_sheet_selector(cable_sheets_input)
+                logger.info(f"Извлечение текста с листов: {cable_sheets_input}")
+                final_cable_text = extract_text_from_xlsx(source_path, selected_sheets=selected_sheets)
+            except Exception as e:
+                logger.error(f"Ошибка ввода листов: {e}. Используем авто-поиск.")
+                final_cable_text = auto_cable_text
+        elif cable_pages_input:
+            try:
+                page_range = parse_page_range(cable_pages_input)
+                logger.info(f"Извлечение текста со страниц: {cable_pages_input}")
+                final_cable_text = extract_text_from_pdf(source_path, page_range=page_range)
+            except Exception as e:
+                logger.error(f"Ошибка ввода страниц: {e}. Используем авто-поиск.")
+                final_cable_text = auto_cable_text
+        else:
+            logger.info("Используется автоматический поиск раздела.")
+            final_cable_text = auto_cable_text
+
+        (out_dir / "debug_cable_text_used.txt").write_text(final_cable_text, encoding="utf-8")
+
+        if not final_cable_text.strip():
+            logger.warning("Текст КЖ пуст! Пропускаем этап кабелей.")
+            cable_data = {"tables": {"cable_journal": []}}
+        else:
+            cable_resp = generate_with_policy(
+                cfg=cfg,
+                options=options,
+                limiter=limiter,
+                step_name="cables",
+                prompt=PROMPT_CABLES + f"\n\nТЕКСТ КАБЕЛЬНОГО ЖУРНАЛА:\n{final_cable_text[:40000]}",
+                primary_model=options.model_cables,
+                fallback_models=options.model_cables_fallbacks,
+            )
+            cable_json_str = JsonFinder.extract_first_json(cable_resp)
+            cable_data = safe_json_loads(cable_json_str, default_value={"tables": {"cable_journal": []}})
+
+        # Сохраняем результат
+        cables_json_path.write_text(json.dumps(cable_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        #time.sleep(300)
+
+    # 4. Основной JSON (Сборка)
+    logger.info("Шаг 3: Сборка итогового JSON...")
+
+    # Формируем промпт на основе equipment_data и первой страницы
+    main_prompt_text = get_main_prompt(source_header_text, equipment_data).replace("{schema}", cfg.schema_json)
+
+    main_resp = generate_with_policy(
+        cfg=cfg,
+        options=options,
+        limiter=limiter,
+        step_name="main",
+        prompt=main_prompt_text,
+        primary_model=options.model_main,
+        fallback_models=options.model_main_fallbacks,
+    )
+    main_json_str = JsonFinder.extract_first_json(main_resp)
+
+    if not main_json_str:
+        logger.error("Не удалось сгенерировать основной JSON")
+        main_json_str = json.dumps(equipment_data, ensure_ascii=False, indent=2)
+
+    # Фикс структуры (FERP)
+    try:
+        main_data = json.loads(main_json_str)
+        main_data = fix_ferp_structure(main_data)
+        main_json_str = json.dumps(main_data, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.error(f"Ошибка при фиксе JSON: {e}")
+
+    validated_path = out_dir / "validated.json"
+    validated_path.write_text(main_json_str, encoding="utf-8")
+
+    # 5. Rationale (Обоснование)
+    logger.info("Шаг 5: Обоснование коэффициентов...")
+    try:
+        enrich_rationale_for_folder(out_dir)
+    except Exception as e:
+        logger.error(f"Ошибка обогащения (rationale): {e}")
+
+    # 6. Merge (Слияние кабелей и оборудования)
+    logger.info("Шаг 4: Объединение данных...")
+    # Используем cables_json_path, который мы определили ранее
+    if cables_json_path.exists():
+        try:
+            merged_path_str = merge_files(str(validated_path), str(cables_json_path), do_validate=True)
+            merged_path = Path(merged_path_str)
+            validated_path.write_text(merged_path.read_text(encoding="utf-8"), encoding="utf-8")
+        except Exception as e:
+            logger.error(f"Ошибка слияния: {e}")
+
+    # 7. Рендер Word/Excel
+    logger.info("Шаг 6: Генерация документов...")
+    try:
+        render_pnr_for_object(out_dir)
+    except Exception as e:
+        logger.exception(f"Ошибка рендера: {e}")
+
+    logger.success(f"Готово: {project_name}")
+
+    if settings.move_source_files:
+        move_file_to(source_path, settings.processed_dir)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Автоматическая обработка PDF/XLSX/JSON для ПНР.")
+    parser.add_argument("--mode", choices=["watch", "once", "file"], default="watch",
+                        help="watch: следить за папкой; once: обработать текущие PDF/XLSX/JSON в папке один раз; file: обработать конкретные файлы.")
+    parser.add_argument("--file", dest="files", action="append",
+                        help="Путь к PDF/XLSX/JSON для режима file. Можно указать несколько раз.")
+    parser.add_argument("--watch-dir", type=Path, default=DEFAULT_WATCH_DIR)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_BASE)
+    parser.add_argument("--processed-dir", type=Path, default=DEFAULT_PROCESSED_DIR)
+    parser.add_argument("--error-dir", type=Path, default=DEFAULT_ERROR_DIR)
+    parser.add_argument("--poll-interval", type=int, default=5)
+    parser.add_argument("--action", choices=["full", "render", "skip"], default="full",
+                        help="Действие по умолчанию для каждого файла.")
+    parser.add_argument("--spec-pages", help="Страницы спецификации, например 2-5,8.")
+    parser.add_argument("--cable-pages", help="Страницы кабельного журнала, например 12-15.")
+    parser.add_argument("--spec-sheets", help="Листы спецификации для XLSX, например Спецификация,Sheet2.")
+    parser.add_argument("--cable-sheets", help="Листы кабельного журнала для XLSX, например Кабели,Sheet3.")
+    parser.add_argument("--force-cables-regen", action="store_true",
+                        help="Перегенерировать cables_parsed.json даже если файл уже существует.")
+    parser.add_argument("--llm-provider", choices=["gemini", "openrouter", "ollama"], default=DEFAULT_LLM_PROVIDER,
+                        help="Провайдер LLM для equipment/cables/main.")
+    parser.add_argument("--model-equipment", default=DEFAULT_MODEL_EQUIPMENT,
+                        help="Модель для шага анализа оборудования.")
+    parser.add_argument("--model-cables", default=DEFAULT_MODEL_CABLES,
+                        help="Модель для шага анализа кабельного журнала.")
+    parser.add_argument("--model-main", default=DEFAULT_MODEL_MAIN,
+                        help="Модель для шага сборки итогового JSON.")
+    parser.add_argument("--model-rationale", default=DEFAULT_MODEL_RATIONALE,
+                        help="Зарезервировано под шаг rationale.")
+    parser.add_argument("--model-equipment-fallbacks", default="",
+                        help="Fallback модели для equipment через запятую.")
+    parser.add_argument("--model-cables-fallbacks", default="",
+                        help="Fallback модели для cables через запятую.")
+    parser.add_argument("--model-main-fallbacks", default="",
+                        help="Fallback модели для main через запятую.")
+    parser.add_argument("--llm-min-interval-sec", type=float, default=1.5,
+                        help="Минимальная пауза между LLM-запросами.")
+    parser.add_argument("--llm-max-retries-per-model", type=int, default=3,
+                        help="Количество повторов на одну модель.")
+    parser.add_argument("--llm-backoff-sec", type=float, default=3.0,
+                        help="Базовая задержка ретрая.")
+    parser.add_argument("--llm-backoff-multiplier", type=float, default=1.8,
+                        help="Множитель задержки ретрая.")
+    parser.add_argument("--queue-strategy", choices=["name", "size_asc", "size_desc", "mtime"], default="name",
+                        help="Порядок очереди файлов.")
+    parser.add_argument("--no-interactive", action="store_true",
+                        help="Отключить вопросы в консоли и работать только по параметрам/автопоиску.")
+    parser.add_argument("--no-move", action="store_true",
+                        help="Не перемещать исходные файлы после обработки.")
+    parser.add_argument("--interactive-wizard", action="store_true",
+                        help="Перед запуском задать параметры через мастер в консоли.")
+    return parser
+
+
+def build_settings_from_args(args: argparse.Namespace) -> tuple[PipelineSettings, RunOptions]:
+    def parse_fallbacks(raw: str) -> tuple[str, ...]:
+        return tuple(chunk.strip() for chunk in (raw or "").split(",") if chunk.strip())
+
+    settings = PipelineSettings(
+        watch_dir=args.watch_dir,
+        output_base=args.output_dir,
+        processed_dir=args.processed_dir,
+        error_dir=args.error_dir,
+        poll_interval=max(args.poll_interval, 1),
+        move_source_files=not args.no_move,
+    )
+    options = RunOptions(
+        action=args.action,
+        interactive=not args.no_interactive,
+        spec_pages=args.spec_pages,
+        cable_pages=args.cable_pages,
+        spec_sheets=args.spec_sheets,
+        cable_sheets=args.cable_sheets,
+        force_cables_regen=args.force_cables_regen,
+        llm_provider=args.llm_provider,
+        model_equipment=args.model_equipment,
+        model_cables=args.model_cables,
+        model_main=args.model_main,
+        model_rationale=args.model_rationale,
+        model_equipment_fallbacks=parse_fallbacks(args.model_equipment_fallbacks),
+        model_cables_fallbacks=parse_fallbacks(args.model_cables_fallbacks),
+        model_main_fallbacks=parse_fallbacks(args.model_main_fallbacks),
+        llm_min_interval_sec=max(0.0, float(args.llm_min_interval_sec)),
+        llm_max_retries_per_model=max(1, int(args.llm_max_retries_per_model)),
+        llm_backoff_sec=max(0.0, float(args.llm_backoff_sec)),
+        llm_backoff_multiplier=max(1.0, float(args.llm_backoff_multiplier)),
+        queue_strategy=args.queue_strategy,
+    )
+    return settings, options
+
+
+def apply_script_run_settings(
+    settings: PipelineSettings,
+    options: RunOptions,
+    mode: str,
+    files: list[Path],
+) -> tuple[PipelineSettings, RunOptions, str, list[Path]]:
+    if not USE_SCRIPT_RUN_SETTINGS:
+        return settings, options, mode, files
+
+    mode = SCRIPT_MODE
+    files = [Path(path) for path in SCRIPT_FILES]
+
+    options.action = SCRIPT_ACTION
+    options.interactive = SCRIPT_INTERACTIVE
+    options.llm_provider = SCRIPT_LLM_PROVIDER
+    options.model_equipment = SCRIPT_MODEL_EQUIPMENT
+    options.model_cables = SCRIPT_MODEL_CABLES
+    options.model_main = SCRIPT_MODEL_MAIN
+    options.model_rationale = SCRIPT_MODEL_RATIONALE
+    options.model_equipment_fallbacks = SCRIPT_FALLBACK_MODELS_EQUIPMENT
+    options.model_cables_fallbacks = SCRIPT_FALLBACK_MODELS_CABLES
+    options.model_main_fallbacks = SCRIPT_FALLBACK_MODELS_MAIN
+    options.llm_min_interval_sec = SCRIPT_LLM_MIN_INTERVAL_SEC
+    options.llm_max_retries_per_model = SCRIPT_LLM_MAX_RETRIES_PER_MODEL
+    options.llm_backoff_sec = SCRIPT_LLM_BACKOFF_SEC
+    options.llm_backoff_multiplier = SCRIPT_LLM_BACKOFF_MULTIPLIER
+    options.queue_strategy = SCRIPT_QUEUE_STRATEGY
+    settings.move_source_files = SCRIPT_MOVE_SOURCE_FILES
+
+    logger.info("Применены ручные настройки запуска из тела скрипта (USE_SCRIPT_RUN_SETTINGS=True).")
+    logger.info(
+        f"Run profile: mode={mode}, provider={options.llm_provider}, "
+        f"models(eq/cab/main)=({options.model_equipment}/{options.model_cables}/{options.model_main}), "
+        f"queue={options.queue_strategy}, min_interval={options.llm_min_interval_sec}s"
+    )
+    return settings, options, mode, files
+
+
+def run_interactive_wizard(
+    settings: PipelineSettings,
+    options: RunOptions,
+    mode: str,
+    files: list[Path],
+) -> tuple[PipelineSettings, RunOptions, str, list[Path]]:
+    selected_mode = prompt_choice(
+        "Режим запуска:",
+        {"1": "Следить за папкой", "2": "Один проход по папке", "3": "Обработать конкретные файлы"},
+        default="1" if mode == "watch" else "2" if mode == "once" else "3",
+    )
+    mode = {"1": "watch", "2": "once", "3": "file"}.get(selected_mode, mode)
+
+    watch_dir_input = prompt_text("Папка с PDF/XLSX/JSON", str(settings.watch_dir))
+    output_dir_input = prompt_text("Папка результата", str(settings.output_base))
+    processed_dir_input = prompt_text("Папка processed", str(settings.processed_dir))
+    error_dir_input = prompt_text("Папка errors", str(settings.error_dir))
+    action_raw = prompt_choice(
+        "Действие по умолчанию для каждого файла:",
+        {"1": "Полный цикл", "2": "Только рендер", "3": "Пропуск"},
+        default="1" if options.action == "full" else "2" if options.action == "render" else "3",
+    )
+
+    if mode == "file":
+        files_input = prompt_text("PDF/XLSX/JSON файлы через ';'", ";".join(str(path) for path in files))
+        files = [Path(chunk.strip()) for chunk in files_input.split(";") if chunk.strip()]
+
+    spec_pages = prompt_text("Страницы спецификации PDF", options.spec_pages or "")
+    cable_pages = prompt_text("Страницы кабельного журнала PDF", options.cable_pages or "")
+    spec_sheets = prompt_text("Листы спецификации XLSX", options.spec_sheets or "")
+    cable_sheets = prompt_text("Листы кабельного журнала XLSX", options.cable_sheets or "")
+    llm_provider = prompt_text("LLM provider (gemini/openrouter/ollama)", options.llm_provider)
+    model_equipment = prompt_text("Модель для оборудования", options.model_equipment)
+    model_cables = prompt_text("Модель для кабелей", options.model_cables)
+    model_main = prompt_text("Модель для основного JSON", options.model_main)
+    model_rationale = prompt_text("Модель для rationale (резерв)", options.model_rationale)
+    move_files = prompt_text("Перемещать исходные файлы после обработки? yes/no", "yes").lower() != "no"
+
+    settings = PipelineSettings(
+        watch_dir=Path(watch_dir_input),
+        output_base=Path(output_dir_input),
+        processed_dir=Path(processed_dir_input),
+        error_dir=Path(error_dir_input),
+        poll_interval=settings.poll_interval,
+        move_source_files=move_files,
+    )
+    options = RunOptions(
+        action=resolve_action(action_raw),
+        interactive=True,
+        spec_pages=spec_pages or None,
+        cable_pages=cable_pages or None,
+        spec_sheets=spec_sheets or None,
+        cable_sheets=cable_sheets or None,
+        force_cables_regen=options.force_cables_regen,
+        llm_provider=llm_provider,
+        model_equipment=model_equipment,
+        model_cables=model_cables,
+        model_main=model_main,
+        model_rationale=model_rationale,
+    )
+    return settings, options, mode, files
+
+
+def sort_source_files(files: list[Path], strategy: str) -> list[Path]:
+    if strategy == "size_asc":
+        return sorted(files, key=lambda p: p.stat().st_size if p.exists() else 0)
+    if strategy == "size_desc":
+        return sorted(files, key=lambda p: p.stat().st_size if p.exists() else 0, reverse=True)
+    if strategy == "mtime":
+        return sorted(files, key=lambda p: p.stat().st_mtime if p.exists() else 0)
+    return sorted(files, key=lambda p: p.name.lower())
+
+
+def collect_source_files(mode: str, settings: PipelineSettings, files: Iterable[Path], queue_strategy: str = "name") -> list[Path]:
+    if mode == "file":
+        return sort_source_files([Path(path) for path in files], queue_strategy)
+    ignored_names = {"cables_parsed.json", "validated.json", "package.json", "settings.json"}
+    collected = list(
+        list(settings.watch_dir.glob("*.pdf"))
+        + list(settings.watch_dir.glob("*.xlsx"))
+        + [
+            path for path in settings.watch_dir.glob("*.json")
+            if path.name not in ignored_names and not path.name.endswith(".error.txt")
+        ]
+    )
+    return sort_source_files(collected, queue_strategy)
+
+
+def main_loop(settings: PipelineSettings, options: RunOptions, mode: str, files: list[Path] | None = None):
+    # Настройка логгера в файл
+    log_file = Path("pipeline.log")
+    logger.add(log_file, rotation="10 MB", level="INFO")
+
+    logger.info(f"Режим запуска: {mode}")
+    logger.info(f"Папка входа: {settings.watch_dir}")
+    settings.watch_dir.mkdir(parents=True, exist_ok=True)
+    settings.error_dir.mkdir(parents=True, exist_ok=True)
+    settings.output_base.mkdir(parents=True, exist_ok=True)
+
+    # Проверка ключей перед стартом
+    cfg = Config.load()
+    provider = (options.llm_provider or "").strip().lower()
+    if provider == "gemini" and not cfg.gemini_api_keys:
+        logger.critical("Gemini API ключи не найдены! Остановка.")
+        return
+    if provider == "openrouter" and not cfg.openrouter_api_key:
+        logger.critical("OpenRouter API ключ не найден! Остановка.")
+        return
+    if provider not in {"gemini", "openrouter", "ollama"}:
+        logger.critical(f"Неподдерживаемый LLM provider: {options.llm_provider}")
+        return
+
+    files = files or []
+    limiter = LLMRateLimiter(options.llm_min_interval_sec)
+
+    while True:
+        source_files = collect_source_files(mode, settings, files, options.queue_strategy)
+        if not source_files:
+            if mode in {"once", "file"}:
+                logger.info("Файлы PDF/XLSX/JSON для обработки не найдены.")
+                return
+            time.sleep(settings.poll_interval)
+            continue
+
+        for source_file in source_files:
+            try:
+                process_source_file(source_file, settings, options, limiter)
+            except Exception as e:
+                logger.exception(f"Критическая ошибка обработки {source_file.name}: {e}")
+                # Перемещаем в ошибки, чтобы не зацикливаться
+                if settings.move_source_files:
+                    move_file_to(source_file, settings.error_dir)
+
+        if mode in {"once", "file"}:
+            return
+
+        time.sleep(settings.poll_interval)
+
+
+if __name__ == "__main__":
+    parser = build_parser()
+    args = parser.parse_args()
+    settings, options = build_settings_from_args(args)
+    files = [Path(path) for path in (args.files or [])]
+    mode = args.mode
+    settings, options, mode, files = apply_script_run_settings(settings, options, mode, files)
+
+    if args.interactive_wizard:
+        settings, options, mode, files = run_interactive_wizard(settings, options, mode, files)
+
+    main_loop(settings, options, mode, files)
