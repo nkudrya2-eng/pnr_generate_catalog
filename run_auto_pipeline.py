@@ -1,11 +1,16 @@
 import argparse
+import csv
 import json
+import os
 import random
 import shutil
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Iterable
+from urllib import error as urllib_error
+from urllib import request as urllib_request
 from loguru import logger
 
 # --- ИМПОРТЫ ПРОЕКТА ---
@@ -44,12 +49,19 @@ SCRIPT_INTERACTIVE = False
 SCRIPT_MOVE_SOURCE_FILES = True
 SCRIPT_QUEUE_STRATEGY = "size_asc"  # name / size_asc / size_desc / mtime
 
-SCRIPT_LLM_PROVIDER = "openrouter"  # gemini / openrouter / ollama
-SCRIPT_MODEL_EQUIPMENT = "openrouter/elephant-alpha"
-SCRIPT_MODEL_CABLES = "openrouter/elephant-alpha"
-SCRIPT_MODEL_MAIN = "openrouter/elephant-alpha"
-SCRIPT_MODEL_RATIONALE = "openrouter/elephant-alpha"
+# SCRIPT_LLM_PROVIDER = "openrouter"  # gemini / openrouter / ollama
+# SCRIPT_MODEL_EQUIPMENT = "openrouter/elephant-alpha"
+# SCRIPT_MODEL_CABLES = "openrouter/elephant-alpha"
+# SCRIPT_MODEL_MAIN = "z-ai/glm-4.5-air:free"
+# SCRIPT_MODEL_RATIONALE = "openrouter/elephant-alpha"
 # Альтернатива (бесплатная): z-ai/glm-4.5-air:free
+
+# Gemini профиль (закомментирован, для быстрого возврата):
+SCRIPT_LLM_PROVIDER = "gemini"
+SCRIPT_MODEL_EQUIPMENT = "gemini-3.1-flash-lite-preview"
+SCRIPT_MODEL_CABLES = "gemini-3.1-flash-lite-preview"
+SCRIPT_MODEL_MAIN = "gemini-3-flash-preview"
+SCRIPT_MODEL_RATIONALE = "gemini-3-flash-preview"
 
 # Запасные модели на случай лимитов/ошибок (по желанию)
 SCRIPT_FALLBACK_MODELS_EQUIPMENT: tuple[str, ...] = ("z-ai/glm-4.5-air:free",)
@@ -61,6 +73,10 @@ SCRIPT_LLM_MIN_INTERVAL_SEC = 1.5
 SCRIPT_LLM_MAX_RETRIES_PER_MODEL = 3
 SCRIPT_LLM_BACKOFF_SEC = 3.0
 SCRIPT_LLM_BACKOFF_MULTIPLIER = 1.8
+JOURNAL_DIR_NAME = "_journal"
+JOURNAL_CSV_NAME = "pipeline_runs.csv"
+JOURNAL_JSONL_NAME = "pipeline_runs.jsonl"
+JOURNAL_WEBHOOK_ENV = "PIPELINE_JOURNAL_WEBHOOK_URL"
 
 
 @dataclass
@@ -304,6 +320,116 @@ def safe_json_loads(json_str: str, default_value=None):
     except json.JSONDecodeError as e:
         logger.error(f"JSON Decode Error: {e}")
         return default_value
+
+
+def save_debug_text(out_dir: Path, filename: str, content: str) -> None:
+    if not content:
+        return
+    try:
+        (out_dir / filename).write_text(content, encoding="utf-8")
+    except Exception as exc:
+        logger.warning(f"Не удалось сохранить диагностический файл {filename}: {exc}")
+
+
+def warn_invalid_json(
+    out_dir: Path,
+    *,
+    step_name: str,
+    filename: str,
+    raw_text: str,
+    error_text: str,
+    issues: list[str],
+) -> None:
+    message = f"{step_name}: JSON невалиден, этап продолжен. {error_text}"
+    logger.warning(message)
+    issues.append(message)
+    save_debug_text(out_dir, filename, raw_text)
+
+
+def ensure_pipeline_json_shape(data: object, fallback_project_name: str = "") -> dict:
+    payload = data if isinstance(data, dict) else {}
+    project = payload.get("project") if isinstance(payload.get("project"), dict) else {}
+    equipment = payload.get("equipment") if isinstance(payload.get("equipment"), list) else []
+    tables = payload.get("tables") if isinstance(payload.get("tables"), dict) else {}
+    summaries = payload.get("summaries") if isinstance(payload.get("summaries"), dict) else {}
+
+    if fallback_project_name and not project.get("project_code"):
+        project["project_code"] = fallback_project_name
+
+    tables.setdefault("equipment_3_1", [])
+    tables.setdefault("calc_4_1", [])
+    tables.setdefault("ferp_4_2", [])
+    tables.setdefault("cable_sections", [])
+    tables.setdefault("cable_journal", [])
+
+    cable_totals = summaries.get("cable_sections_totals")
+    if not isinstance(cable_totals, dict):
+        cable_totals = {}
+    for key in ["scs_lines", "insulation_sections", "link_lines", "video_coax_lines", "optical_lines"]:
+        cable_totals.setdefault(key, 0)
+    summaries["cable_sections_totals"] = cable_totals
+    summaries["notes"] = str(summaries.get("notes") or "")
+
+    payload["project"] = project
+    payload["equipment"] = equipment
+    payload["tables"] = tables
+    payload["summaries"] = summaries
+    return payload
+
+
+def append_journal_entry(settings: PipelineSettings, entry: dict) -> None:
+    journal_dir = settings.output_base / JOURNAL_DIR_NAME
+    journal_dir.mkdir(parents=True, exist_ok=True)
+
+    csv_path = journal_dir / JOURNAL_CSV_NAME
+    jsonl_path = journal_dir / JOURNAL_JSONL_NAME
+    fieldnames = [
+        "timestamp",
+        "project",
+        "source_file",
+        "status",
+        "action",
+        "llm_provider",
+        "equipment_model",
+        "cables_model",
+        "main_model",
+        "output_dir",
+        "issues",
+    ]
+    row = {key: entry.get(key, "") for key in fieldnames}
+    row["issues"] = " | ".join(entry.get("issues", []))
+
+    try:
+        csv_exists = csv_path.exists()
+        with csv_path.open("a", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            if not csv_exists:
+                writer.writeheader()
+            writer.writerow(row)
+    except Exception as exc:
+        logger.warning(f"Не удалось записать CSV-дневник: {exc}")
+
+    try:
+        with jsonl_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        logger.warning(f"Не удалось записать JSONL-дневник: {exc}")
+
+    webhook_url = os.getenv(JOURNAL_WEBHOOK_ENV, "").strip()
+    if not webhook_url:
+        return
+
+    try:
+        request = urllib_request.Request(
+            webhook_url,
+            data=json.dumps(entry, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        with urllib_request.urlopen(request, timeout=10) as response:
+            response.read()
+    except (urllib_error.URLError, TimeoutError, OSError) as exc:
+        logger.warning(f"Онлайн-дневник недоступен, локальная запись сохранена: {exc}")
 
 
 def parse_page_range(page_input: str) -> list[int]:
@@ -676,7 +802,7 @@ def load_source_sections(file_path: Path) -> tuple[str, str, str, str]:
 
     if suffix == ".json":
         raw_json = file_path.read_text(encoding="utf-8")
-        parsed_json = json.loads(raw_json)
+        parsed_json = safe_json_loads(raw_json, default_value={})
         first_page = build_project_header_from_json(parsed_json, file_path.stem)
         return raw_json, raw_json, "", first_page
 
@@ -803,279 +929,369 @@ def process_source_file(source_path: Path, settings: PipelineSettings, options: 
     project_name = source_path.stem.replace(" ", "_")
     out_dir = settings.output_base / project_name
     out_dir.mkdir(parents=True, exist_ok=True)
+    issues: list[str] = []
+    status = "success"
+    selected_action = options.action
+    journal_started_at = datetime.now().isoformat(timespec="seconds")
 
-    action = options.action
-    if options.interactive:
-        choice = prompt_choice(
-            f"ФАЙЛ: {source_path.name}\nВыберите действие:",
-            {
-                "1": "Полный цикл (LLM запросы + рендер)",
-                "2": "Только рендер (из существующих JSON)",
-                "3": "Пропустить",
-            },
-            default="1" if action == "full" else "2" if action == "render" else "3",
+    try:
+        action = options.action
+        if options.interactive:
+            choice = prompt_choice(
+                f"ФАЙЛ: {source_path.name}\nВыберите действие:",
+                {
+                    "1": "Полный цикл (LLM запросы + рендер)",
+                    "2": "Только рендер (из существующих JSON)",
+                    "3": "Пропустить",
+                },
+                default="1" if action == "full" else "2" if action == "render" else "3",
+            )
+            action = resolve_action(choice)
+        selected_action = action
+
+        if action == "skip":
+            status = "skipped"
+            logger.info(f"Пропуск файла {source_path.name}")
+            return
+
+        if action == "render":
+            logger.info(f"Запуск ТОЛЬКО РЕНДЕРА для {source_path.name}")
+            try:
+                render_pnr_for_object(out_dir)
+                logger.success(f"Готово: {project_name}")
+                if settings.move_source_files:
+                    move_file_to(source_path, settings.processed_dir)
+            except Exception as e:
+                status = "render_error"
+                issues.append(f"render: {e}")
+                logger.exception(f"Ошибка рендера: {e}")
+            return
+
+        cfg = Config.load()
+        llm_provider = (options.llm_provider or "").strip().lower()
+        if llm_provider == "gemini" and not cfg.gemini_api_keys:
+            status = "config_error"
+            issues.append("Gemini API ключи не найдены.")
+            logger.error("Gemini API ключи не найдены.")
+            return
+        if llm_provider == "openrouter" and not cfg.openrouter_api_key:
+            status = "config_error"
+            issues.append("OpenRouter API ключ не найден.")
+            logger.error("OpenRouter API ключ не найден.")
+            return
+        logger.info(
+            f"LLM provider={llm_provider}, equipment={options.model_equipment}, "
+            f"cables={options.model_cables}, main={options.model_main}"
         )
-        action = resolve_action(choice)
 
-    if action == "skip":
-        logger.info(f"Пропуск файла {source_path.name}")
-        return
+        logger.info(f"Чтение исходного файла ({source_path.suffix.lower()}) и разделение на секции...")
+        full_text, spec_text, auto_cable_text, source_header_text = load_source_sections(source_path)
 
-    if action == "render":
-        logger.info(f"Запуск ТОЛЬКО РЕНДЕРА для {source_path.name}")
-        try:
-            render_pnr_for_object(out_dir)
-            logger.success(f"Готово: {project_name}")
-            if settings.move_source_files:
-                move_file_to(source_path, settings.processed_dir)
-        except Exception as e:
-            logger.exception(f"Ошибка рендера: {e}")
-        return
+        if not full_text:
+            status = "input_error"
+            issues.append(f"Не удалось извлечь текст из {source_path.suffix.lower()}")
+            logger.error(f"Не удалось извлечь текст из {source_path.suffix.lower()}")
+            return
 
-    # Если выбор 1 (или другой), продолжаем полный цикл
+        (out_dir / "full_text.txt").write_text(full_text, encoding="utf-8")
+        (out_dir / "debug_spec_text.txt").write_text(spec_text, encoding="utf-8")
 
-    cfg = Config.load()
-    llm_provider = (options.llm_provider or "").strip().lower()
-    if llm_provider == "gemini" and not cfg.gemini_api_keys:
-        logger.error("Gemini API ключи не найдены.")
-        return
-    if llm_provider == "openrouter" and not cfg.openrouter_api_key:
-        logger.error("OpenRouter API ключ не найден.")
-        return
-    logger.info(
-        f"LLM provider={llm_provider}, equipment={options.model_equipment}, "
-        f"cables={options.model_cables}, main={options.model_main}"
-    )
+        logger.info("Шаг 1: Анализ оборудования (Спецификация)...")
 
-    # 1. Умное извлечение текста (в основном для спецификации)
-    logger.info(f"Чтение исходного файла ({source_path.suffix.lower()}) и разделение на секции...")
-    full_text, spec_text, auto_cable_text, source_header_text = load_source_sections(source_path)
+        source_suffix = source_path.suffix.lower()
+        is_excel = source_suffix == ".xlsx"
+        is_json = source_suffix == ".json"
+        final_spec_text = spec_text
+        spec_pages_input = options.spec_pages
+        spec_sheets_input = options.spec_sheets
 
-    if not full_text:
-        logger.error(f"Не удалось извлечь текст из {source_path.suffix.lower()}")
-        return
-
-    # Сохраняем для проверки (Debug)
-    (out_dir / "full_text.txt").write_text(full_text, encoding="utf-8")
-    (out_dir / "debug_spec_text.txt").write_text(spec_text, encoding="utf-8")
-
-    # 2. Обработка Спецификации (с ручным вводом страниц, если не найдена)
-    logger.info("Шаг 1: Анализ оборудования (Спецификация)...")
-
-    source_suffix = source_path.suffix.lower()
-    is_excel = source_suffix == ".xlsx"
-    is_json = source_suffix == ".json"
-    final_spec_text = spec_text
-    spec_pages_input = options.spec_pages
-    spec_sheets_input = options.spec_sheets
-
-    if is_json:
-        logger.info("Источник JSON: этап выделения оборудования через LLM пропускается.")
-        try:
-            equipment_data = json.loads(full_text)
+        if is_json:
+            logger.info("Источник JSON: этап выделения оборудования через LLM пропускается.")
+            source_payload = safe_json_loads(full_text, default_value={})
+            if not source_payload:
+                warn_invalid_json(
+                    out_dir,
+                    step_name="source_input",
+                    filename="source_input_invalid.json.txt",
+                    raw_text=full_text,
+                    error_text="Не удалось распарсить входной JSON, использую пустую структуру.",
+                    issues=issues,
+                )
+            equipment_data = ensure_pipeline_json_shape(source_payload, fallback_project_name=project_name)
             (out_dir / "source_input.json").write_text(
                 json.dumps(equipment_data, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-        except json.JSONDecodeError as e:
-            logger.error(f"Входной JSON невалиден: {e}")
-            return
-    elif not spec_text.strip():
-        logger.warning("Автоматический текст спецификации пуст!")
-        if options.interactive and not (spec_pages_input or spec_sheets_input):
-            print("\n" + "=" * 60)
-            print("Спецификация не найдена автоматически.")
-            if is_excel:
-                spec_sheets_input = prompt_text(
-                    "Укажите листы для Спецификации (например, Лист1,Спецификация) или Enter для пропуска)"
-                )
-            else:
-                spec_pages_input = prompt_text(
-                    "Укажите страницы для Спецификации (например, 2-5, 2,4,6 или Enter для пропуска)"
-                )
-            print("=" * 60 + "\n")
+        elif not spec_text.strip():
+            logger.warning("Автоматический текст спецификации пуст!")
+            issues.append("spec: автоматический текст спецификации пуст.")
+            if options.interactive and not (spec_pages_input or spec_sheets_input):
+                print("\n" + "=" * 60)
+                print("Спецификация не найдена автоматически.")
+                if is_excel:
+                    spec_sheets_input = prompt_text(
+                        "Укажите листы для Спецификации (например, Лист1,Спецификация) или Enter для пропуска)"
+                    )
+                else:
+                    spec_pages_input = prompt_text(
+                        "Укажите страницы для Спецификации (например, 2-5, 2,4,6 или Enter для пропуска)"
+                    )
+                print("=" * 60 + "\n")
 
-        if is_excel and spec_sheets_input:
-            try:
-                selected_sheets = parse_sheet_selector(spec_sheets_input)
-                logger.info(f"Извлечение спецификации с листов: {spec_sheets_input}")
-                final_spec_text = extract_text_from_xlsx(source_path, selected_sheets=selected_sheets)
-                (out_dir / "debug_spec_text_manual.txt").write_text(final_spec_text, encoding="utf-8")
-            except Exception as e:
-                logger.error(f"Ошибка ввода листов спецификации: {e}. Пропуск.")
-        elif spec_pages_input:
-            try:
-                page_range = parse_page_range(spec_pages_input)
-                logger.info(f"Извлечение спецификации со страниц: {spec_pages_input}")
-                final_spec_text = extract_text_from_pdf(source_path, page_range=page_range)
-                (out_dir / "debug_spec_text_manual.txt").write_text(final_spec_text, encoding="utf-8")
-            except Exception as e:
-                logger.error(f"Ошибка ввода страниц спецификации: {e}. Пропуск.")
-
-    if not is_json:
-        if not final_spec_text.strip():
-            logger.warning("Спецификация пуста или пропущена. JSON оборудования будет пустым.")
-            equipment_data = {"equipment": []}
-        else:
-            eq_resp = generate_with_policy(
-                cfg=cfg,
-                options=options,
-                limiter=limiter,
-                step_name="equipment",
-                prompt=PROMPT_EQUIPMENT + f"\n\nТЕКСТ СПЕЦИФИКАЦИИ:\n{final_spec_text[:50000]}",
-                primary_model=options.model_equipment,
-                fallback_models=options.model_equipment_fallbacks,
-            )
-            eq_json_str = JsonFinder.extract_first_json(eq_resp)
-            equipment_data = safe_json_loads(eq_json_str, default_value={"equipment": []})
-
-    (out_dir / "equipment_raw.json").write_text(json.dumps(equipment_data, ensure_ascii=False, indent=2),
-                                                encoding="utf-8")
-    #time.sleep(300)
-
-    # 3. Обработка Кабельного журнала (с проверкой наличия файла и ручным вводом страниц)
-    logger.info("Шаг 2: Анализ кабельного журнала...")
-
-    cables_json_path = out_dir / "cables_parsed.json"
-    
-    if cables_json_path.exists() and not options.force_cables_regen:
-        logger.info(f"Файл {cables_json_path.name} уже существует. Пропускаем генерацию.")
-        # Загружаем существующие данные, чтобы убедиться, что они валидны
-        try:
-            cable_data = json.loads(cables_json_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            logger.error(f"Существующий файл {cables_json_path.name} поврежден. Будет сгенерирован заново.")
-            cables_json_path.unlink() # Удаляем битый файл
-            cable_data = None
-    else:
-        cable_data = None
-
-    if cable_data is None:
-        cable_pages_input = options.cable_pages
-        cable_sheets_input = options.cable_sheets
-        if is_json:
-            logger.info("Источник JSON не содержит авто-источник кабельного журнала. Будет использован только существующий cables_parsed.json.")
-            final_cable_text = ""
-        elif options.interactive and not (cable_pages_input or cable_sheets_input):
-            print("\n" + "=" * 60)
-            print(f"Обработка файла: {source_path.name}")
-            print("Будет использован авто-поиск, если страницы не указать вручную.")
-            if is_excel:
-                cable_sheets_input = prompt_text(
-                    "Укажите листы для Кабельного журнала (например, Кабели,Sheet2) или Enter для авто-поиска)"
-                )
-            else:
-                cable_pages_input = prompt_text(
-                    "Укажите страницы для Кабельного журнала (например, 12-15, 12,14 или Enter для авто-поиска)"
-                )
-            print("=" * 60 + "\n")
+            if is_excel and spec_sheets_input:
+                try:
+                    selected_sheets = parse_sheet_selector(spec_sheets_input)
+                    logger.info(f"Извлечение спецификации с листов: {spec_sheets_input}")
+                    final_spec_text = extract_text_from_xlsx(source_path, selected_sheets=selected_sheets)
+                    (out_dir / "debug_spec_text_manual.txt").write_text(final_spec_text, encoding="utf-8")
+                except Exception as e:
+                    issues.append(f"spec manual selection: {e}")
+                    logger.error(f"Ошибка ввода листов спецификации: {e}. Пропуск.")
+            elif spec_pages_input:
+                try:
+                    page_range = parse_page_range(spec_pages_input)
+                    logger.info(f"Извлечение спецификации со страниц: {spec_pages_input}")
+                    final_spec_text = extract_text_from_pdf(source_path, page_range=page_range)
+                    (out_dir / "debug_spec_text_manual.txt").write_text(final_spec_text, encoding="utf-8")
+                except Exception as e:
+                    issues.append(f"spec manual selection: {e}")
+                    logger.error(f"Ошибка ввода страниц спецификации: {e}. Пропуск.")
 
         if not is_json:
-            final_cable_text = ""
+            if not final_spec_text.strip():
+                logger.warning("Спецификация пуста или пропущена. JSON оборудования будет пустым.")
+                issues.append("equipment: спецификация пуста, использован пустой список оборудования.")
+                equipment_data = ensure_pipeline_json_shape({"equipment": []}, fallback_project_name=project_name)
+            else:
+                eq_resp = generate_with_policy(
+                    cfg=cfg,
+                    options=options,
+                    limiter=limiter,
+                    step_name="equipment",
+                    prompt=PROMPT_EQUIPMENT + f"\n\nТЕКСТ СПЕЦИФИКАЦИИ:\n{final_spec_text[:50000]}",
+                    primary_model=options.model_equipment,
+                    fallback_models=options.model_equipment_fallbacks,
+                )
+                eq_json_str = JsonFinder.extract_first_json(eq_resp)
+                equipment_data = safe_json_loads(eq_json_str, default_value={"equipment": []})
+                if eq_json_str and equipment_data == {"equipment": []}:
+                    warn_invalid_json(
+                        out_dir,
+                        step_name="equipment",
+                        filename="equipment_invalid.json.txt",
+                        raw_text=eq_json_str,
+                        error_text="Использован пустой список оборудования.",
+                        issues=issues,
+                    )
+                elif not eq_json_str:
+                    issues.append("equipment: JSON не найден в ответе LLM, использован пустой список оборудования.")
+                    logger.warning("equipment: JSON не найден в ответе LLM, использован пустой список оборудования.")
+                equipment_data = ensure_pipeline_json_shape(equipment_data, fallback_project_name=project_name)
 
-        if is_excel and cable_sheets_input:
+        (out_dir / "equipment_raw.json").write_text(
+            json.dumps(equipment_data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+        time.sleep(300)
+
+        logger.info("Шаг 2: Анализ кабельного журнала...")
+
+        cables_json_path = out_dir / "cables_parsed.json"
+
+        if cables_json_path.exists() and not options.force_cables_regen:
+            logger.info(f"Файл {cables_json_path.name} уже существует. Пропускаем генерацию.")
             try:
-                selected_sheets = parse_sheet_selector(cable_sheets_input)
-                logger.info(f"Извлечение текста с листов: {cable_sheets_input}")
-                final_cable_text = extract_text_from_xlsx(source_path, selected_sheets=selected_sheets)
-            except Exception as e:
-                logger.error(f"Ошибка ввода листов: {e}. Используем авто-поиск.")
-                final_cable_text = auto_cable_text
-        elif cable_pages_input:
-            try:
-                page_range = parse_page_range(cable_pages_input)
-                logger.info(f"Извлечение текста со страниц: {cable_pages_input}")
-                final_cable_text = extract_text_from_pdf(source_path, page_range=page_range)
-            except Exception as e:
-                logger.error(f"Ошибка ввода страниц: {e}. Используем авто-поиск.")
-                final_cable_text = auto_cable_text
+                cable_data = json.loads(cables_json_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as e:
+                issues.append(f"cables existing: {e}")
+                logger.error(f"Существующий файл {cables_json_path.name} поврежден. Будет сгенерирован заново.")
+                cables_json_path.unlink()
+                cable_data = None
         else:
-            logger.info("Используется автоматический поиск раздела.")
-            final_cable_text = auto_cable_text
+            cable_data = None
 
-        (out_dir / "debug_cable_text_used.txt").write_text(final_cable_text, encoding="utf-8")
+        if cable_data is None:
+            cable_pages_input = options.cable_pages
+            cable_sheets_input = options.cable_sheets
+            if is_json:
+                logger.info("Источник JSON не содержит авто-источник кабельного журнала. Будет использован только существующий cables_parsed.json.")
+                final_cable_text = ""
+            elif options.interactive and not (cable_pages_input or cable_sheets_input):
+                print("\n" + "=" * 60)
+                print(f"Обработка файла: {source_path.name}")
+                print("Будет использован авто-поиск, если страницы не указать вручную.")
+                if is_excel:
+                    cable_sheets_input = prompt_text(
+                        "Укажите листы для Кабельного журнала (например, Кабели,Sheet2) или Enter для авто-поиска)"
+                    )
+                else:
+                    cable_pages_input = prompt_text(
+                        "Укажите страницы для Кабельного журнала (например, 12-15, 12,14 или Enter для авто-поиска)"
+                    )
+                print("=" * 60 + "\n")
 
-        if not final_cable_text.strip():
-            logger.warning("Текст КЖ пуст! Пропускаем этап кабелей.")
-            cable_data = {"tables": {"cable_journal": []}}
+            if not is_json:
+                final_cable_text = ""
+
+            if is_excel and cable_sheets_input:
+                try:
+                    selected_sheets = parse_sheet_selector(cable_sheets_input)
+                    logger.info(f"Извлечение текста с листов: {cable_sheets_input}")
+                    final_cable_text = extract_text_from_xlsx(source_path, selected_sheets=selected_sheets)
+                except Exception as e:
+                    issues.append(f"cables manual selection: {e}")
+                    logger.error(f"Ошибка ввода листов: {e}. Используем авто-поиск.")
+                    final_cable_text = auto_cable_text
+            elif cable_pages_input:
+                try:
+                    page_range = parse_page_range(cable_pages_input)
+                    logger.info(f"Извлечение текста со страниц: {cable_pages_input}")
+                    final_cable_text = extract_text_from_pdf(source_path, page_range=page_range)
+                except Exception as e:
+                    issues.append(f"cables manual selection: {e}")
+                    logger.error(f"Ошибка ввода страниц: {e}. Используем авто-поиск.")
+                    final_cable_text = auto_cable_text
+            else:
+                logger.info("Используется автоматический поиск раздела.")
+                final_cable_text = auto_cable_text
+
+            (out_dir / "debug_cable_text_used.txt").write_text(final_cable_text, encoding="utf-8")
+
+            if not final_cable_text.strip():
+                logger.warning("Текст КЖ пуст! Пропускаем этап кабелей.")
+                issues.append("cables: текст кабельного журнала пуст, использованы пустые таблицы.")
+                cable_data = {"tables": {"cable_journal": [], "cable_sections": []}, "summaries": {}}
+            else:
+                cable_resp = generate_with_policy(
+                    cfg=cfg,
+                    options=options,
+                    limiter=limiter,
+                    step_name="cables",
+                    prompt=PROMPT_CABLES + f"\n\nТЕКСТ КАБЕЛЬНОГО ЖУРНАЛА:\n{final_cable_text[:40000]}",
+                    primary_model=options.model_cables,
+                    fallback_models=options.model_cables_fallbacks,
+                )
+                cable_json_str = JsonFinder.extract_first_json(cable_resp)
+                cable_data = safe_json_loads(
+                    cable_json_str,
+                    default_value={"tables": {"cable_journal": [], "cable_sections": []}, "summaries": {}},
+                )
+                if cable_json_str and cable_data == {"tables": {"cable_journal": [], "cable_sections": []}, "summaries": {}}:
+                    warn_invalid_json(
+                        out_dir,
+                        step_name="cables",
+                        filename="cables_invalid.json.txt",
+                        raw_text=cable_json_str,
+                        error_text="Использованы пустые кабельные таблицы.",
+                        issues=issues,
+                    )
+                elif not cable_json_str:
+                    issues.append("cables: JSON не найден в ответе LLM, использованы пустые кабельные таблицы.")
+                    logger.warning("cables: JSON не найден в ответе LLM, использованы пустые кабельные таблицы.")
+
+            cable_data = ensure_pipeline_json_shape(cable_data, fallback_project_name=project_name)
+            cables_json_path.write_text(json.dumps(cable_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            time.sleep(300)
         else:
-            cable_resp = generate_with_policy(
-                cfg=cfg,
-                options=options,
-                limiter=limiter,
-                step_name="cables",
-                prompt=PROMPT_CABLES + f"\n\nТЕКСТ КАБЕЛЬНОГО ЖУРНАЛА:\n{final_cable_text[:40000]}",
-                primary_model=options.model_cables,
-                fallback_models=options.model_cables_fallbacks,
-            )
-            cable_json_str = JsonFinder.extract_first_json(cable_resp)
-            cable_data = safe_json_loads(cable_json_str, default_value={"tables": {"cable_journal": []}})
+            cable_data = ensure_pipeline_json_shape(cable_data, fallback_project_name=project_name)
 
-        # Сохраняем результат
-        cables_json_path.write_text(json.dumps(cable_data, ensure_ascii=False, indent=2), encoding="utf-8")
-        #time.sleep(300)
+        logger.info("Шаг 3: Сборка итогового JSON...")
 
-    # 4. Основной JSON (Сборка)
-    logger.info("Шаг 3: Сборка итогового JSON...")
+        main_prompt_text = get_main_prompt(source_header_text, equipment_data).replace("{schema}", cfg.schema_json)
 
-    # Формируем промпт на основе equipment_data и первой страницы
-    main_prompt_text = get_main_prompt(source_header_text, equipment_data).replace("{schema}", cfg.schema_json)
+        main_resp = generate_with_policy(
+            cfg=cfg,
+            options=options,
+            limiter=limiter,
+            step_name="main",
+            prompt=main_prompt_text,
+            primary_model=options.model_main,
+            fallback_models=options.model_main_fallbacks,
+        )
+        main_json_str = JsonFinder.extract_first_json(main_resp)
+        main_default = ensure_pipeline_json_shape(
+            {
+                "project": equipment_data.get("project", {}),
+                "equipment": equipment_data.get("equipment", []),
+                "tables": cable_data.get("tables", {}),
+                "summaries": cable_data.get("summaries", {}),
+            },
+            fallback_project_name=project_name,
+        )
 
-    main_resp = generate_with_policy(
-        cfg=cfg,
-        options=options,
-        limiter=limiter,
-        step_name="main",
-        prompt=main_prompt_text,
-        primary_model=options.model_main,
-        fallback_models=options.model_main_fallbacks,
-    )
-    main_json_str = JsonFinder.extract_first_json(main_resp)
+        if not main_json_str:
+            issues.append("main: JSON не найден в ответе LLM, использована fallback-структура.")
+            logger.warning("Не удалось сгенерировать основной JSON, использована fallback-структура.")
+            main_data = main_default
+            save_debug_text(out_dir, "validated_invalid.json.txt", main_resp)
+        else:
+            main_data = safe_json_loads(main_json_str, default_value=main_default)
+            if main_data == main_default and main_json_str != json.dumps(main_default, ensure_ascii=False, indent=2):
+                warn_invalid_json(
+                    out_dir,
+                    step_name="main",
+                    filename="validated_invalid.json.txt",
+                    raw_text=main_json_str,
+                    error_text="Использована fallback-структура validated.json.",
+                    issues=issues,
+                )
 
-    if not main_json_str:
-        logger.error("Не удалось сгенерировать основной JSON")
-        main_json_str = json.dumps(equipment_data, ensure_ascii=False, indent=2)
-
-    # Фикс структуры (FERP)
-    try:
-        main_data = json.loads(main_json_str)
-        main_data = fix_ferp_structure(main_data)
-        main_json_str = json.dumps(main_data, ensure_ascii=False, indent=2)
-    except Exception as e:
-        logger.error(f"Ошибка при фиксе JSON: {e}")
-
-    validated_path = out_dir / "validated.json"
-    validated_path.write_text(main_json_str, encoding="utf-8")
-
-    # 5. Rationale (Обоснование)
-    logger.info("Шаг 5: Обоснование коэффициентов...")
-    try:
-        enrich_rationale_for_folder(out_dir)
-    except Exception as e:
-        logger.error(f"Ошибка обогащения (rationale): {e}")
-
-    # 6. Merge (Слияние кабелей и оборудования)
-    logger.info("Шаг 4: Объединение данных...")
-    # Используем cables_json_path, который мы определили ранее
-    if cables_json_path.exists():
         try:
-            merged_path_str = merge_files(str(validated_path), str(cables_json_path), do_validate=True)
-            merged_path = Path(merged_path_str)
-            validated_path.write_text(merged_path.read_text(encoding="utf-8"), encoding="utf-8")
+            main_data = fix_ferp_structure(ensure_pipeline_json_shape(main_data, fallback_project_name=project_name))
         except Exception as e:
-            logger.error(f"Ошибка слияния: {e}")
+            issues.append(f"fix_ferp_structure: {e}")
+            logger.error(f"Ошибка при фиксе JSON: {e}")
+            main_data = ensure_pipeline_json_shape(main_data, fallback_project_name=project_name)
 
-    # 7. Рендер Word/Excel
-    logger.info("Шаг 6: Генерация документов...")
-    try:
-        render_pnr_for_object(out_dir)
-    except Exception as e:
-        logger.exception(f"Ошибка рендера: {e}")
+        validated_path = out_dir / "validated.json"
+        validated_path.write_text(json.dumps(main_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    logger.success(f"Готово: {project_name}")
+        logger.info("Шаг 5: Обоснование коэффициентов...")
+        try:
+            enrich_rationale_for_folder(out_dir)
+        except Exception as e:
+            issues.append(f"rationale: {e}")
+            logger.error(f"Ошибка обогащения (rationale): {e}")
 
-    if settings.move_source_files:
-        move_file_to(source_path, settings.processed_dir)
+        logger.info("Шаг 4: Объединение данных...")
+        if cables_json_path.exists():
+            try:
+                merged_path_str = merge_files(str(validated_path), str(cables_json_path), do_validate=True)
+                merged_path = Path(merged_path_str)
+                validated_path.write_text(merged_path.read_text(encoding="utf-8"), encoding="utf-8")
+            except Exception as e:
+                issues.append(f"merge: {e}")
+                logger.error(f"Ошибка слияния: {e}")
+
+        logger.info("Шаг 6: Генерация документов...")
+        try:
+            render_pnr_for_object(out_dir)
+        except Exception as e:
+            status = "render_error"
+            issues.append(f"render: {e}")
+            logger.exception(f"Ошибка рендера: {e}")
+        else:
+            logger.success(f"Готово: {project_name}")
+            if settings.move_source_files:
+                move_file_to(source_path, settings.processed_dir)
+    finally:
+        append_journal_entry(
+            settings,
+            {
+                "timestamp": journal_started_at,
+                "project": project_name,
+                "source_file": str(source_path),
+                "status": "warning" if status == "success" and issues else status,
+                "action": selected_action,
+                "llm_provider": options.llm_provider,
+                "equipment_model": options.model_equipment,
+                "cables_model": options.model_cables,
+                "main_model": options.model_main,
+                "output_dir": str(out_dir),
+                "issues": issues,
+            },
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:

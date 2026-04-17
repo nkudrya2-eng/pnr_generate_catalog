@@ -1,49 +1,357 @@
-# PNR Generator (Gemini)
+# PNR Generator Gemini
 
-Кратко: инструмент извлекает текст из XLSX, просит LLM вернуть JSON по схеме, валидирует/нормализует его и рендерит ПНР (DOCX/PDF) по шаблонам.
+Проект автоматизирует подготовку ПНР-документации из `PDF`, `XLSX` и входных `JSON`.
 
-## Поток обработки
-1. `extractor/excel.py` читает XLSX и собирает текст по листам.
-2. `prompt/builder.py` собирает промпт на основе шаблона и JSON-схемы.
-3. LLM возвращает JSON (валидируется и сохраняется как `validated.json`).
-4. При наличии `cables_parsed.json` выполняется merge в `validated_merged.json`, а `validated.json` перезаписывается слитой версией.
-5. `renderer/render_pnr.py` формирует DOCX/PDF по шаблонам.
+Основной рабочий сценарий сейчас завязан на [`run_auto_pipeline.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/run_auto_pipeline.py), который:
 
-## Требования
-- Python 3.10+
-- Зависимости проекта (основные): `openpyxl`, `loguru`, `docxtpl`, `python-docx`, `jsonschema`.
+1. Читает исходный файл.
+2. Пытается выделить спецификацию и кабельный журнал.
+3. Запрашивает у LLM JSON по оборудованию.
+4. Запрашивает у LLM JSON по кабелям.
+5. Собирает итоговый `validated.json`.
+6. Обогащает данные.
+7. Сливает кабельные таблицы.
+8. Генерирует документы.
 
-## Конфигурация
-- `config.py` — основная конфигурация пайплайна (пути, модель/провайдер LLM, таймеры).
-- `renderer/config.py` — пути к шаблонам DOCX (ПНР/ПМИ).
+## Что важно после последних изменений
 
-Важно:
-- В `config.py` сейчас зашиты ключи. Рекомендуется вынести их в переменные окружения/`.env` и не коммитить секреты.
-- Базовый путь по умолчанию: `c:/temp/2`. Измени `base_dir` при необходимости.
+- Пайплайн больше не должен останавливаться только из-за невалидного JSON.
+- Если JSON от модели не парсится, скрипт пишет предупреждение в лог и продолжает работу с fallback-структурой.
+- Диагностические сырые JSON-ответы сохраняются в папку проекта.
+- Добавлен дневник запусков:
+  - локальный CSV: `Output/_journal/pipeline_runs.csv`
+  - локальный JSONL: `Output/_journal/pipeline_runs.jsonl`
+  - опционально онлайн через webhook: `PIPELINE_JOURNAL_WEBHOOK_URL`
 
-## Запуск
-- Положи входные XLSX в папку `base_dir` (по умолчанию `c:/temp/2`).
-- Запусти:
+## Структура проекта
+
+- [`run_auto_pipeline.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/run_auto_pipeline.py) — основной автоматический пайплайн.
+- [`main.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/main.py) — альтернативный/более старый пайплайн.
+- [`run_preprocessing.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/run_preprocessing.py) — отдельная предварительная обработка спецификаций.
+- [`run_cables_processing.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/run_cables_processing.py) — отдельная обработка кабельных журналов.
+- [`renderer/`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/renderer) — рендер Word/PDF.
+- [`extractor/`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/extractor) — извлечение текста и JSON.
+- [`llm/`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/llm) — клиенты LLM.
+- [`_tools/`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/_tools) — вспомогательные утилиты.
+- [`schema.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/schema.py) — JSON-схема.
+- [`config.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/config.py) — загрузка конфигурации.
+
+## Поддерживаемые входы
+
+### `PDF`
+
+Используется для проектов, где спецификация и кабельный журнал лежат в одном PDF.
+
+Что делает пайплайн:
+
+1. Извлекает текст из всех страниц.
+2. Пытается автоматически отделить спецификацию от кабельного журнала.
+3. При `interactive=True` позволяет вручную задать страницы для спецификации и кабелей.
+
+### `XLSX`
+
+Используется для Excel-спецификаций и журналов.
+
+Что делает пайплайн:
+
+1. Считывает листы.
+2. Пытается по названиям и содержимому определить, какие листы относятся к спецификации, а какие к кабелям.
+3. При `interactive=True` позволяет вручную выбрать листы.
+
+### `JSON`
+
+Используется, если у вас уже есть исходная JSON-структура проекта.
+
+Что делает пайплайн:
+
+1. Пропускает шаг выделения оборудования через LLM.
+2. Пытается использовать входной JSON как основу.
+3. Если входной JSON повреждён, продолжает работу с пустой безопасной структурой и пишет предупреждение.
+
+## Основной запуск
+
+### Запуск из CLI
 
 ```powershell
-python main.py
+python run_auto_pipeline.py --mode once
 ```
 
-## Выходные артефакты
-Для каждого XLSX создаётся папка `Output/<имя_файла>/` с файлами:
-- `full_text.txt` / `full_text.json` — извлечённый текст.
-- `used_prompt.txt` — промпт, отправленный в LLM.
-- `validated.json` — итоговый JSON по схеме (валидный, pretty-printed).
-- `validated_merged.json` — JSON после слияния `cables_parsed.json` (если он есть).
-- `raw_response.txt` / `*.error.txt` — диагностика при ошибках.
-- `<имя>-ПНР.docx`, `<имя>-ПНР.pdf` — рендер ПНР.
-- `<имя>-ПМИ.docx` — рендер ПМИ (если задан шаблон).
+### Обработка конкретного файла
 
-## Структура проекта (кратко)
-- `main.py` — основной вход и пайплайн.
-- `extractor/` — извлечение текста из XLSX и поиск JSON в ответе LLM.
-- `llm/` — клиенты LLM и фабрика.
-- `prompt/` — сборка промпта.
-- `renderer/` — рендер DOCX/PDF по JSON.
-- `_tools/` — утилиты для merge/валидации JSON.
-- `processor.py` — legacy-пайплайн (не используется в `main.py`, оставлен для справки).
+```powershell
+python run_auto_pipeline.py --mode file --file "c:\temp\3\pdf\project.pdf"
+```
+
+### Режим слежения за папкой
+
+```powershell
+python run_auto_pipeline.py --mode watch
+```
+
+## Ключевые параметры
+
+- `--mode`
+  - `watch` — постоянно следить за папкой.
+  - `once` — один раз обработать всё, что найдено во входной папке.
+  - `file` — обработать только явно указанные файлы.
+- `--file` — путь к файлу, можно указывать несколько раз.
+- `--watch-dir` — входная папка.
+- `--output-dir` — базовая папка результата.
+- `--processed-dir` — папка для уже обработанных файлов.
+- `--error-dir` — папка для файлов с критическими ошибками.
+- `--action`
+  - `full` — полный цикл.
+  - `render` — только рендер из существующего `validated.json`.
+  - `skip` — пропуск.
+- `--spec-pages` — ручной выбор страниц спецификации в PDF.
+- `--cable-pages` — ручной выбор страниц кабельного журнала в PDF.
+- `--spec-sheets` — ручной выбор листов спецификации в Excel.
+- `--cable-sheets` — ручной выбор листов кабельного журнала в Excel.
+- `--force-cables-regen` — перегенерировать `cables_parsed.json`, даже если он уже есть.
+- `--llm-provider` — `gemini`, `openrouter`, `ollama`.
+- `--model-equipment` — модель для шага оборудования.
+- `--model-cables` — модель для шага кабелей.
+- `--model-main` — модель для сборки итогового JSON.
+
+## Запуск из IDE
+
+В [`run_auto_pipeline.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/run_auto_pipeline.py) есть блок ручных настроек:
+
+- `USE_SCRIPT_RUN_SETTINGS`
+- `SCRIPT_MODE`
+- `SCRIPT_ACTION`
+- `SCRIPT_INTERACTIVE`
+- `SCRIPT_LLM_PROVIDER`
+- `SCRIPT_MODEL_EQUIPMENT`
+- `SCRIPT_MODEL_CABLES`
+- `SCRIPT_MODEL_MAIN`
+
+Если `USE_SCRIPT_RUN_SETTINGS = True`, эти значения переопределяют CLI-аргументы.
+
+## Как проходит обработка файла
+
+### Шаг 1. Чтение исходника
+
+Скрипт загружает `PDF`, `XLSX` или `JSON`, извлекает полный текст и сохраняет служебные файлы:
+
+- `full_text.txt`
+- `debug_spec_text.txt`
+- `debug_spec_text_manual.txt` при ручном выборе
+- `debug_cable_text_used.txt`
+
+### Шаг 2. Анализ оборудования
+
+Если вход не `JSON`, текст спецификации отправляется в LLM по промпту `PROMPT_EQUIPMENT`.
+
+Результат сохраняется в:
+
+- `equipment_raw.json`
+
+Если JSON от модели невалиден:
+
+- пайплайн не падает
+- пишется предупреждение в лог
+- сохраняется `equipment_invalid.json.txt`
+- используется пустой список оборудования
+
+### Шаг 3. Анализ кабельного журнала
+
+Кабельный текст отправляется в LLM по промпту `PROMPT_CABLES`.
+
+Результат сохраняется в:
+
+- `cables_parsed.json`
+
+Если JSON от модели невалиден:
+
+- пайплайн не падает
+- сохраняется `cables_invalid.json.txt`
+- подставляются пустые кабельные таблицы
+
+### Шаг 4. Сборка основного JSON
+
+Основной промпт строится на базе:
+
+- первой страницы/заголовка проекта
+- предварительного списка оборудования
+- схемы из `schema.py`
+
+Результат сохраняется в:
+
+- `validated.json`
+
+Если JSON от модели невалиден:
+
+- пайплайн не падает
+- сохраняется `validated_invalid.json.txt`
+- `validated.json` формируется из fallback-структуры
+
+### Шаг 5. Обогащение
+
+Запускается `_tools/enrich_rationale.py`, который дополняет обоснования.
+
+Если шаг падает:
+
+- пайплайн продолжает выполнение
+- ошибка уходит в лог и дневник
+
+### Шаг 6. Merge
+
+Если есть `cables_parsed.json`, выполняется merge через [`_tools/validate_merged_json.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/_tools/validate_merged_json.py).
+
+Что важно:
+
+- схема всё ещё проверяется
+- при ошибке проверки пайплайн не останавливается
+- merged-версия сохраняется как `validated_merged.json`
+- после merge итог снова записывается в `validated.json`
+
+### Шаг 7. Рендер
+
+Рендер запускается через [`renderer/render_pnr.py`](/c:/Users/n.kudrya/PycharmProjects/Pnr_generator_Gemini/renderer/render_pnr.py).
+
+Ожидается, что в папке проекта уже лежит `validated.json`.
+
+## Что лежит в папке результата
+
+Для каждого проекта создаётся каталог:
+
+```text
+Output/<имя_проекта>/
+```
+
+Типичные файлы внутри:
+
+- `full_text.txt`
+- `debug_spec_text.txt`
+- `debug_spec_text_manual.txt`
+- `debug_cable_text_used.txt`
+- `equipment_raw.json`
+- `cables_parsed.json`
+- `validated.json`
+- `validated_merged.json`
+- `source_input.json`
+- `source_input_invalid.json.txt`
+- `equipment_invalid.json.txt`
+- `cables_invalid.json.txt`
+- `validated_invalid.json.txt`
+- итоговые `.docx` / `.pdf`
+
+Не все файлы появляются всегда. Диагностические файлы создаются только при проблемах соответствующего этапа.
+
+## Дневник запусков
+
+### Локальный дневник
+
+Теперь каждый запуск фиксируется в:
+
+- `Output/_journal/pipeline_runs.csv`
+- `Output/_journal/pipeline_runs.jsonl`
+
+Записываются поля:
+
+- `timestamp`
+- `project`
+- `source_file`
+- `status`
+- `action`
+- `llm_provider`
+- `equipment_model`
+- `cables_model`
+- `main_model`
+- `output_dir`
+- `issues`
+
+Это уже удобно для контроля очереди, ошибок и повторных прогонов.
+
+### Онлайн-дневник
+
+Самый практичный вариант сейчас: `Google Sheets` через `Apps Script Web App`.
+
+Схема такая:
+
+1. Создаёте Google Таблицу.
+2. В `Apps Script` публикуете веб-приложение, принимающее `POST` с JSON.
+3. В окружении задаёте `PIPELINE_JOURNAL_WEBHOOK_URL`.
+4. Скрипт после каждого файла отправляет туда запись дневника.
+
+Если webhook недоступен:
+
+- пайплайн не падает
+- запись всё равно остаётся в локальном CSV/JSONL
+
+### Почему это лучше обычной локальной таблицы
+
+- есть локальный резерв без сети
+- есть онлайн-видимость для нескольких людей
+- Google Sheets проще для диспетчеризации, чем писать отдельную БД
+
+## Рекомендация по онлайн-дневнику
+
+Если нужен быстрый и практичный вариант без отдельного сервера, рекомендую такой стек:
+
+1. Локально оставляем `CSV + JSONL`.
+2. Для онлайна используем `Google Sheets + Apps Script webhook`.
+
+Почему именно так:
+
+- внедряется быстро
+- не требует отдельного backend
+- легко фильтровать проблемные файлы
+- удобно делиться с коллегами
+
+Если потом потребуется серьёзная эксплуатация, следующий шаг:
+
+1. `SQLite/PostgreSQL` как основной журнал.
+2. Google Sheets только как витрина или отчёт.
+
+## Переменные окружения
+
+Сейчас для работы актуальны:
+
+- ключи LLM из `.env` / `config.py`
+- `PIPELINE_JOURNAL_WEBHOOK_URL` — необязательный webhook для онлайн-дневника
+
+Пример для PowerShell:
+
+```powershell
+$env:PIPELINE_JOURNAL_WEBHOOK_URL="https://script.google.com/macros/s/XXXX/exec"
+python run_auto_pipeline.py --mode once
+```
+
+## Типовые проблемы
+
+### Модель вернула битый JSON
+
+Теперь это не критическая ошибка.
+
+Что произойдёт:
+
+- будет предупреждение в логах
+- создастся диагностический `*.txt`
+- пайплайн продолжит работу на fallback-структуре
+
+### Нет кабельного журнала
+
+Это допустимо.
+
+Что произойдёт:
+
+- будут подставлены пустые кабельные таблицы
+- рендер всё равно попытается выполниться
+
+### Повреждён входной `JSON`
+
+Что произойдёт:
+
+- пайплайн не остановится на этом месте
+- будет создан диагностический файл
+- скрипт продолжит работу с безопасной пустой структурой
+
+## Что имеет смысл улучшить дальше
+
+1. Вынести настройки дневника в `config.py`.
+2. Добавить отдельный статус `warning`, если файл обработан, но с fallback-данными.
+3. Добавить идентификатор запуска и длительность обработки.
+4. Перестать хранить большие паузы `time.sleep(300)` в основном потоке или сделать их настраиваемыми.
+5. Добавить шаблон Google Apps Script прямо в репозиторий.
