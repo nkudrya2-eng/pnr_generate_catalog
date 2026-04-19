@@ -1,3 +1,4 @@
+"""Legacy batch helper. Primary entrypoint is run_auto_pipeline.py."""
 import sys
 import json
 from pathlib import Path
@@ -12,9 +13,6 @@ from llm.factory import create_llm
 from prompt.builder import PromptBuilder
 from extractor.json_utils import JsonFinder
 from main import normalize_and_write_json, countdown
-
-# Путь к папке с файлами (хардкод по задаче)
-TARGET_DIR = Path(r"c:\Users\n.kudrya\Documents\Работа\Ермаковский\КСБ\2026-02-09 (отправка полного комплекта)\Спецификации")
 
 
 def extract_project_info(wb: openpyxl.Workbook) -> str:
@@ -88,37 +86,49 @@ def extract_equipment_table(wb: openpyxl.Workbook) -> List[Dict[str, Any]]:
     return data
 
 
-def process_spec_file(xlsx_path: Path, cfg: Config, llm, prompt_builder: PromptBuilder):
-    logger.info(f"--- Обработка спецификации: {xlsx_path.name} ---")
+def process_spec_file(file_path: Path, cfg: Config, llm, prompt_builder: PromptBuilder):
+    logger.info(f"--- Обработка файла: {file_path.name} ---")
+    context_text = ""
     
-    try:
-        wb = openpyxl.load_workbook(xlsx_path, data_only=True)
-    except Exception as e:
-        logger.error(f"Ошибка открытия файла {xlsx_path}: {e}")
-        return
+    if file_path.suffix.lower() == ".xlsx":
+        try:
+            wb = openpyxl.load_workbook(file_path, data_only=True)
+            project_name = extract_project_info(wb)
+            raw_items = extract_equipment_table(wb)
+            
+            if not raw_items:
+                logger.warning("Не найдено оборудование для обработки.")
+                return
 
-    project_name = extract_project_info(wb)
-    raw_items = extract_equipment_table(wb)
-    
-    if not raw_items:
-        logger.warning("Не найдено оборудование для обработки.")
+            # Формируем текстовое представление для LLM
+            context_text = f"ИМЯ ПРОЕКТА (из штампа): {project_name}\n\n"
+            context_text += "ТАБЛИЦА ОБОРУДОВАНИЯ (Raw Data):\n"
+            context_text += json.dumps(raw_items, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.error(f"Ошибка обработки XLSX {file_path}: {e}")
+            return
+            
+    elif file_path.suffix.lower() == ".json":
+        try:
+            json_data = json.loads(file_path.read_text(encoding="utf-8"))
+            context_text = f"ИСТОЧНИК ДАННЫХ: {file_path.name}\n\n"
+            context_text += "JSON ДАННЫЕ:\n"
+            context_text += json.dumps(json_data, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.error(f"Ошибка чтения JSON {file_path}: {e}")
+            return
+    else:
         return
-
-    # Формируем текстовое представление для LLM
-    # Мы явно указываем имя проекта, чтобы LLM заполнила document_context
-    context_text = f"ИМЯ ПРОЕКТА (из штампа): {project_name}\n\n"
-    context_text += "ТАБЛИЦА ОБОРУДОВАНИЯ (Raw Data):\n"
-    context_text += json.dumps(raw_items, ensure_ascii=False, indent=2)
 
     # Создаем папку вывода
-    out_dir = cfg.output_dir / xlsx_path.stem
+    out_dir = cfg.output_dir / file_path.stem
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Сохраняем артефакты
     (out_dir / "extracted_context.txt").write_text(context_text, encoding="utf-8")
 
     # Генерируем промпт
-    prompt = prompt_builder.build(context_text, xlsx_path.name)
+    prompt = prompt_builder.build(context_text, file_path.name)
     (out_dir / "used_prompt.txt").write_text(prompt, encoding="utf-8")
 
     logger.info("Отправка запроса в LLM...")
@@ -148,11 +158,11 @@ def main():
     llm = create_llm(cfg)
     prompt_builder = PromptBuilder(cfg.prompt_file, cfg.schema_json, cfg.service)
 
-    files = list(TARGET_DIR.glob("*.xlsx"))
-    logger.info(f"Найдено файлов для обработки: {len(files)} в папке {TARGET_DIR}")
+    files = list(cfg.spec_batch_target_dir.glob("*.xlsx")) + list(cfg.spec_batch_target_dir.glob("*.json"))
+    logger.info(f"Найдено файлов для обработки: {len(files)} в папке {cfg.spec_batch_target_dir}")
 
-    for xlsx_file in files:
-        process_spec_file(xlsx_file, cfg, llm, prompt_builder)
+    for file_path in files:
+        process_spec_file(file_path, cfg, llm, prompt_builder)
         countdown(5, "Пауза между файлами")
 
 

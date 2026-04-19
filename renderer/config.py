@@ -1,23 +1,22 @@
-# renderer/config.py
-from pathlib import Path
 from dataclasses import dataclass
+from pathlib import Path
+
+from config import Config
 
 
 @dataclass
 class RendererConfig:
-    # где лежат JSON
-    base_output_dir: Path = Path(r"c:/temp/2/Output")
-
-    # пути к шаблонам
-    pnr_template: Path = Path(r"c:/temp/2/templates/template.docx")
-    pmi_template: Path = Path(r"c:/temp/2/templates/template_pmi.docx")
-
-    # имя json
+    base_output_dir: Path
+    pnr_template: Path
+    pmi_template: Path
     json_name: str = "validated.json"
-
-    # имя итоговых документов
     pnr_output_name: str = "PNR2.docx"
     pmi_output_name: str = "PMI.docx"
 
 
-config = RendererConfig()
+_app_config = Config.load()
+config = RendererConfig(
+    base_output_dir=_app_config.output_dir,
+    pnr_template=_app_config.pnr_template,
+    pmi_template=_app_config.pmi_template,
+)

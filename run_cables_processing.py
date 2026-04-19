@@ -1,24 +1,15 @@
+"""Legacy cable helper. Primary entrypoint is run_auto_pipeline.py."""
 import json
+import os
 import time
 from pathlib import Path
 import openpyxl
 from loguru import logger
-
+from typing import List, Optional
 from config import Config
 from llm.factory import create_llm
 from extractor.json_utils import JsonFinder
-from main import countdown
-
-# Пути
-INPUT_DIR = Path(r"c:\temp\2\temp\cables")
-OUTPUT_BASE_DIR = Path(r"c:\temp\2\Output")
-
-# Ключи API
-API_KEYS = [
-    "AIzaSyBoRPAe3T5Ve4FyNSJxei9gu8F_FoTCq4w",
-    "AIzaSyDaKxuVoacZ3zgU1iBwEQS_RCFb01WyD0k",
-    "AIzaSyAxCF8Lg7MVsXPNsYg8BokLH1Y7cqUUyik",
-]
+from main import countdown, safe_generate
 
 CABLE_PROMPT_TEMPLATE = """
 Ты — инженер ПНР. Твоя задача — извлечь данные кабельного журнала из предоставленного текста (Excel) и сформировать JSON для документации.
@@ -33,7 +24,7 @@ CABLE_PROMPT_TEMPLATE = """
    - "is_scs_line": true для витой пары (UTP, FTP, cat.5e, cat.6).
    - "needs_insulation_test": true для силовых кабелей (ВВГ, NYM, КГ).
    - "system": укажи систему (СКС, Электроснабжение, СВН, ЛВС, Оптика).
-
+Большее число чаще всего соответствует длине кабеля
 ТРЕБУЕМАЯ СТРУКТУРА JSON:
 {{
   "tables": {{
@@ -95,30 +86,81 @@ def extract_text_from_xlsx(path: Path) -> str:
         logger.error(f"Ошибка чтения Excel {path}: {e}")
         return ""
 
-def process_cable_file(xlsx_path: Path, cfg: Config, llm):
-    logger.info(f"--- Обработка кабельного журнала: {xlsx_path.name} ---")
-    
-    excel_text = extract_text_from_xlsx(xlsx_path)
-    if not excel_text:
-        logger.warning("Файл пуст или не прочитан.")
-        return
+def find_target_project_name(projects_dir: Path, cable_stem: str) -> str:
+    """
+    Ищет имя проекта (имя JSON-файла) в projects_dir, 
+    которое соответствует имени файла кабельного журнала.
+    """
+    if not projects_dir.exists():
+        return cable_stem
 
-    prompt = CABLE_PROMPT_TEMPLATE.format(excel_dump=excel_text)
+    # Ищем среди json файлов, исключая служебные
+    candidates = [f.stem for f in projects_dir.glob("*.json") 
+                  if f.name not in ["package.json", "settings.json", "validated.json"]]
     
-    logger.info("Отправка запроса в Gemini...")
-    response = llm.generate(prompt)
+    best_match = None
+    best_len = 0
+    
+    # Нормализация: нижний регистр и замена разделителей на пробелы для лучшего матчинга
+    cable_norm = cable_stem.lower().replace("_", " ").replace(".", " ")
+    
+    for proj_name in candidates:
+        proj_norm = proj_name.lower().replace("_", " ").replace(".", " ")
+        
+        # Ищем общий префикс (начало имени)
+        common = os.path.commonprefix([cable_norm, proj_norm])
+        
+        # Если совпадение существенное (>10 символов), считаем это кандидатом
+        if len(common) > best_len and len(common) > 10:
+            best_len = len(common)
+            best_match = proj_name
+            
+    if best_match:
+        logger.info(f"🔗 Сопоставлено: '{cable_stem}' -> Проект '{best_match}'")
+        return best_match
+        
+    logger.warning(f"⚠️ Не найден JSON проекта для '{cable_stem}'. Использую имя файла как есть.")
+    return cable_stem
+
+def process_cable_data(
+    source_name: str, 
+    text_pages: List[str], 
+    cfg: Config
+) -> bool:
+    """Обрабатывает данные кабельного журнала (из Excel или PDF-текста)."""
+    logger.info(f"--- Обработка кабельного журнала: {source_name} ---")
+    
+    # 1. Сначала определяем целевой проект и путь, чтобы проверить существование
+    project_name = find_target_project_name(cfg.projects_dir, Path(source_name).stem)
+    out_dir = cfg.output_dir / project_name
+    out_path = out_dir / "cables_parsed.json"
+
+    if out_path.exists():
+        logger.info(f"⏩ Файл уже существует, пропуск: {out_path}")
+        return False
+
+    # 2. Подготовка текста
+    # Если страниц много, Ollama может подавиться.
+    # Для локальной LLM лучше обрабатывать постранично и сливать, 
+    # но для начала попробуем отправить всё, если страниц < 10.
+    
+    full_text = "\n".join(text_pages)
+    if not full_text:
+         logger.warning("Текст пуст.")
+         return False
+
+    prompt = CABLE_PROMPT_TEMPLATE.format(excel_dump=full_text)
+    
+    logger.info(f"Отправка запроса в LLM ({cfg.service})...")
+    response = safe_generate(cfg, prompt)
     
     json_str = JsonFinder.extract_first_json(response)
     if not json_str:
-        logger.error("Gemini не вернула JSON.")
-        return
+        logger.error("LLM не вернула JSON.")
+        return True  # Запрос был, квоту потратили, нужна пауза
 
-    # Определяем папку вывода: c:\temp\2\Output\{ИмяФайлаБезРасширения}
-    project_name = xlsx_path.stem
-    out_dir = OUTPUT_BASE_DIR / project_name
+    # Создаем папку, если вдруг её нет (хотя find_target ищет по существующим)
     out_dir.mkdir(parents=True, exist_ok=True)
-    
-    out_path = out_dir / "cables_parsed.json"
     
     try:
         # Валидация JSON (просто парсинг)
@@ -131,29 +173,32 @@ def process_cable_file(xlsx_path: Path, cfg: Config, llm):
     except json.JSONDecodeError as e:
         logger.error(f"Ошибка парсинга JSON от LLM: {e}")
         (out_dir / "cables_error.txt").write_text(response, encoding="utf-8")
+        
+    return True
+
+def process_cable_file(xlsx_path: Path, cfg: Config) -> bool:
+    """Обертка для работы с файлами Excel (старый режим)."""
+    excel_text = extract_text_from_xlsx(xlsx_path)
+    if not excel_text:
+        return False
+    # Передаем как одну большую страницу
+    return process_cable_data(xlsx_path.name, [excel_text], cfg)
+
 
 def main():
     cfg = Config.load()
     cfg.use_llm = True
     # Используем быструю модель
-    cfg.gemini_model = "gemini-2.0-flash-lite-preview-02-05"
+    cfg.gemini_model = "gemini-2.5-flash"
 
-    files = list(INPUT_DIR.glob("*.xlsx"))
-    logger.info(f"Найдено файлов кабельных журналов: {len(files)} в {INPUT_DIR}")
+    files = list(cfg.cables_input_dir.glob("*.xlsx"))
+    logger.info(f"Найдено файлов кабельных журналов: {len(files)} в {cfg.cables_input_dir}")
 
-    for i, f in enumerate(files):
+    for f in files:
         if f.name.startswith("~$"): continue
 
-        # Ротация ключей
-        current_key = API_KEYS[i % len(API_KEYS)]
-        cfg.gemini_api_key = current_key
-        logger.info(f"🔑 Ключ [{i % len(API_KEYS) + 1}/{len(API_KEYS)}]: ...{current_key[-6:]}")
-        
-        llm = create_llm(cfg)
-        
-        process_cable_file(f, cfg, llm)
-        
-        countdown(60, "Пауза между файлами")
+        if process_cable_file(f, cfg):
+            countdown(60, "Пауза между файлами")
 
 if __name__ == "__main__":
     main()

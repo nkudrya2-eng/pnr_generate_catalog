@@ -1,3 +1,4 @@
+"""Primary production entrypoint for the PNR pipeline."""
 import argparse
 import csv
 import json
@@ -6,11 +7,12 @@ import random
 import shutil
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 from urllib import error as urllib_error
 from urllib import request as urllib_request
+from zoneinfo import ZoneInfo
 from loguru import logger
 
 # --- ИМПОРТЫ ПРОЕКТА ---
@@ -26,10 +28,11 @@ from renderer.render_pnr import render_pnr_for_object
 from _tools.validate_merged_json import merge_files
 
 # --- КОНФИГУРАЦИЯ ПО УМОЛЧАНИЮ ---
-DEFAULT_WATCH_DIR = Path(r"c:\temp\3\pdf")
-DEFAULT_OUTPUT_BASE = Path(r"c:\temp\3\Output")
-DEFAULT_PROCESSED_DIR = Path(r"c:\temp\3\Processed")
-DEFAULT_ERROR_DIR = Path(r"c:\temp\3\Errors")
+_APP_DEFAULTS = Config.load()
+DEFAULT_WATCH_DIR = _APP_DEFAULTS.watch_dir
+DEFAULT_OUTPUT_BASE = _APP_DEFAULTS.output_dir
+DEFAULT_PROCESSED_DIR = _APP_DEFAULTS.processed_dir
+DEFAULT_ERROR_DIR = _APP_DEFAULTS.error_dir
 
 # --- LLM ПО УМОЛЧАНИЮ ---
 DEFAULT_LLM_PROVIDER = "openrouter"
@@ -69,10 +72,13 @@ SCRIPT_FALLBACK_MODELS_CABLES: tuple[str, ...] = ("z-ai/glm-4.5-air:free",)
 SCRIPT_FALLBACK_MODELS_MAIN: tuple[str, ...] = ("z-ai/glm-4.5-air:free",)
 
 # Ограничение частоты и ретраи для LLM
-SCRIPT_LLM_MIN_INTERVAL_SEC = 1.5
+SCRIPT_LLM_MIN_INTERVAL_SEC = 1200.0
 SCRIPT_LLM_MAX_RETRIES_PER_MODEL = 3
 SCRIPT_LLM_BACKOFF_SEC = 3.0
 SCRIPT_LLM_BACKOFF_MULTIPLIER = 1.8
+SCRIPT_FIRST_START_TZ = "Asia/Yakutsk"
+SCRIPT_FIRST_START_HOUR = 6
+SCRIPT_FIRST_START_MINUTE = 0
 JOURNAL_DIR_NAME = "_journal"
 JOURNAL_CSV_NAME = "pipeline_runs.csv"
 JOURNAL_JSONL_NAME = "pipeline_runs.jsonl"
@@ -106,7 +112,7 @@ class RunOptions:
     model_equipment_fallbacks: tuple[str, ...] = ()
     model_cables_fallbacks: tuple[str, ...] = ()
     model_main_fallbacks: tuple[str, ...] = ()
-    llm_min_interval_sec: float = 1.5
+    llm_min_interval_sec: float = 1200.0
     llm_max_retries_per_model: int = 3
     llm_backoff_sec: float = 3.0
     llm_backoff_multiplier: float = 1.8
@@ -432,6 +438,53 @@ def append_journal_entry(settings: PipelineSettings, entry: dict) -> None:
         logger.warning(f"Онлайн-дневник недоступен, локальная запись сохранена: {exc}")
 
 
+def format_seconds_brief(seconds: float) -> str:
+    total_seconds = max(0, int(round(seconds)))
+    minutes, secs = divmod(total_seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}ч {minutes:02d}м {secs:02d}с"
+    if minutes:
+        return f"{minutes}м {secs:02d}с"
+    return f"{secs}с"
+
+
+def visible_sleep(seconds: float, label: str) -> None:
+    remaining = max(0, int(round(seconds)))
+    if remaining <= 0:
+        return
+
+    logger.info(f"{label}: старт ожидания {format_seconds_brief(remaining)}")
+    checkpoints = {remaining}
+    checkpoints.update({60, 30, 10, 5, 4, 3, 2, 1})
+
+    while remaining > 0:
+        if remaining in checkpoints:
+            logger.info(f"{label}: осталось {format_seconds_brief(remaining)}")
+        step = 1 if remaining <= 10 else min(30, remaining)
+        time.sleep(step)
+        remaining -= step
+
+    logger.info(f"{label}: ожидание завершено")
+
+
+def get_timezone_or_fallback(tz_name: str):
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        logger.warning(f"Не удалось загрузить таймзону {tz_name}, использую UTC+09:00.")
+        return timezone(timedelta(hours=9))
+
+
+def get_seconds_until_next_scheduled_start(tz_name: str, hour: int, minute: int) -> tuple[float, datetime, datetime]:
+    tz = get_timezone_or_fallback(tz_name)
+    now_local = datetime.now(tz)
+    target_local = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target_local <= now_local:
+        target_local += timedelta(days=1)
+    return (target_local - now_local).total_seconds(), now_local, target_local
+
+
 def parse_page_range(page_input: str) -> list[int]:
     pages: list[int] = []
     for chunk in page_input.split(","):
@@ -716,14 +769,13 @@ def extract_section_text(full_text: str, keywords: list) -> str:
     return full_text
 
 
-def get_main_prompt(first_page_text, equipment_json):
+def get_main_prompt(template_path: Path, first_page_text, equipment_json):
     # Пытаемся загрузить внешний файл, если его нет — заглушка
     try:
-       base_prompt = Path("prompt_pnr_full.txt").read_text(encoding="utf-8")
-#        base_prompt = Path(r"c:\temp\3\prompt_pnr_full_ПТР_Ермак.txt").read_text(encoding="utf-8")
+        base_prompt = template_path.read_text(encoding="utf-8")
 
     except FileNotFoundError:
-        logger.warning("prompt_pnr_full.txt не найден!")
+        logger.warning(f"{template_path.name} не найден!")
         base_prompt = "Сформируй JSON на основе данных: {rows}"
 
     combined_text = f"""
@@ -854,8 +906,7 @@ class LLMRateLimiter:
         now = time.monotonic()
         sleep_for = self._next_allowed_at - now
         if sleep_for > 0:
-            logger.info(f"Rate limiter: пауза {sleep_for:.2f}s перед следующим LLM-запросом.")
-            time.sleep(sleep_for)
+            visible_sleep(sleep_for, "Rate limiter до следующего LLM-запроса")
         self._next_allowed_at = time.monotonic() + self.min_interval_sec
 
 
@@ -917,7 +968,7 @@ def generate_with_policy(
                     break
                 sleep_s = backoff_base * (backoff_mult ** (attempt - 1)) + random.uniform(0, 0.6)
                 logger.warning(f"[{step_name}] Ошибка: {exc}. Повтор через {sleep_s:.2f}s")
-                time.sleep(sleep_s)
+                visible_sleep(sleep_s, f"[{step_name}] Пауза перед повторной попыткой")
         logger.warning(f"[{step_name}] Переключение на fallback-модель после неуспеха: {model}")
 
     raise RuntimeError(f"[{step_name}] Все модели не дали валидный ответ. Последняя ошибка: {last_error}")
@@ -1093,8 +1144,6 @@ def process_source_file(source_path: Path, settings: PipelineSettings, options: 
             encoding="utf-8",
         )
 
-        time.sleep(300)
-
         logger.info("Шаг 2: Анализ кабельного журнала...")
 
         cables_json_path = out_dir / "cables_parsed.json"
@@ -1192,13 +1241,12 @@ def process_source_file(source_path: Path, settings: PipelineSettings, options: 
 
             cable_data = ensure_pipeline_json_shape(cable_data, fallback_project_name=project_name)
             cables_json_path.write_text(json.dumps(cable_data, ensure_ascii=False, indent=2), encoding="utf-8")
-            time.sleep(300)
         else:
             cable_data = ensure_pipeline_json_shape(cable_data, fallback_project_name=project_name)
 
         logger.info("Шаг 3: Сборка итогового JSON...")
 
-        main_prompt_text = get_main_prompt(source_header_text, equipment_data).replace("{schema}", cfg.schema_json)
+        main_prompt_text = get_main_prompt(cfg.prompt_file, source_header_text, equipment_data).replace("{schema}", cfg.schema_json)
 
         main_resp = generate_with_policy(
             cfg=cfg,
@@ -1329,8 +1377,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Fallback модели для cables через запятую.")
     parser.add_argument("--model-main-fallbacks", default="",
                         help="Fallback модели для main через запятую.")
-    parser.add_argument("--llm-min-interval-sec", type=float, default=1.5,
-                        help="Минимальная пауза между LLM-запросами.")
+    parser.add_argument("--llm-min-interval-sec", type=float, default=1200.0,
+                        help="Минимальная пауза между LLM-запросами. По умолчанию 1200 секунд (20 минут).")
     parser.add_argument("--llm-max-retries-per-model", type=int, default=3,
                         help="Количество повторов на одну модель.")
     parser.add_argument("--llm-backoff-sec", type=float, default=3.0,
@@ -1537,6 +1585,17 @@ def main_loop(settings: PipelineSettings, options: RunOptions, mode: str, files:
 
     files = files or []
     limiter = LLMRateLimiter(options.llm_min_interval_sec)
+    startup_delay_sec, yakutsk_now, yakutsk_target = get_seconds_until_next_scheduled_start(
+        SCRIPT_FIRST_START_TZ,
+        SCRIPT_FIRST_START_HOUR,
+        SCRIPT_FIRST_START_MINUTE,
+    )
+    logger.info(
+        f"Первый запуск по {SCRIPT_FIRST_START_TZ}: сейчас "
+        f"{yakutsk_now.strftime('%Y-%m-%d %H:%M:%S %z')}, старт в "
+        f"{yakutsk_target.strftime('%Y-%m-%d %H:%M:%S %z')}"
+    )
+    visible_sleep(startup_delay_sec, f"Ожидание первого старта до {SCRIPT_FIRST_START_HOUR:02d}:{SCRIPT_FIRST_START_MINUTE:02d} {SCRIPT_FIRST_START_TZ}")
 
     while True:
         source_files = collect_source_files(mode, settings, files, options.queue_strategy)

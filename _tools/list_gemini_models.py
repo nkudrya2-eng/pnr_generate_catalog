@@ -1,35 +1,56 @@
-import google.generativeai as genai
-import sys
-from pathlib import Path
-
-# Добавляем корень проекта в sys.path, чтобы импортировать Config
-sys.path.append(str(Path(__file__).resolve().parent.parent))
+from google import genai
+from google.genai import types
+import time
 
 from config import Config
 
-def list_models():
-    cfg = Config.load()
-    cfg.normalize()
-    
-    if not cfg.gemini_api_keys:
-        print("No Gemini API keys found in config.")
-        return
 
-    # Используем первый ключ для проверки
-    api_key = cfg.gemini_api_keys[0]
-    genai.configure(api_key=api_key)
+def check_keys_new_sdk(keys):
+    for i, key in enumerate(keys, 1):
+        print(f"\n{'=' * 40}")
+        print(f" ПРОВЕРКА КЛЮЧА №{i} (Новый SDK)")
+        print(f"{'=' * 40}")
 
-    print(f"Listing models using key: {api_key[:5]}...{api_key[-5:]}")
-    print("-" * 60)
-    print(f"{'Name':<40} | {'Supported Generation Methods'}")
-    print("-" * 60)
+        try:
+            # Инициализация нового клиента
+            client = genai.Client(api_key=key)
 
-    try:
-        for m in genai.list_models():
-            methods = m.supported_generation_methods
-            print(f"{m.name:<40} | {methods}")
-    except Exception as e:
-        print(f"Error listing models: {e}")
+            # Получаем список моделей
+            # В новом SDK метод называется models.list()
+            available_models = list(client.models.list())
+
+            print(f"{'ID Модели':<35} | {'Статус':<15} | {'Результат'}")
+            print("-" * 80)
+
+            for model in available_models:
+                # Нам нужны только модели Gemini
+                if "gemini" in model.name:
+                    try:
+                        # Пробуем отправить запрос
+                        response = client.models.generate_content(
+                            model=model.name,
+                            contents="Hi",
+                            config=types.GenerateContentConfig(max_output_tokens=2)
+                        )
+                        print(f"{model.name:<35} | OK            | Готова")
+                    except Exception as e:
+                        err = str(e).lower()
+                        if "429" in err:
+                            status = "LIMIT (429)"
+                        elif "404" in err:
+                            status = "NOT FOUND"
+                        elif "403" in err:
+                            status = "FORBIDDEN"
+                        else:
+                            status = "ERROR"
+                        print(f"{model.name:<35} | {status:<15} | {str(e)[:30]}")
+
+                    time.sleep(0.5)  # Пауза, чтобы Google не ругался
+
+        except Exception as e:
+            print(f"[!] Ошибка клиента для ключа №{i}: {e}")
+
 
 if __name__ == "__main__":
-    list_models()
+    cfg = Config.load()
+    check_keys_new_sdk(cfg.gemini_api_keys or [])

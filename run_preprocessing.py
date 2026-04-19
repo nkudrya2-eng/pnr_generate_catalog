@@ -1,3 +1,4 @@
+"""Legacy preprocessing helper. Primary entrypoint is run_auto_pipeline.py."""
 import json
 import re
 import sys
@@ -11,39 +12,79 @@ from loguru import logger
 from config import Config
 from llm.factory import create_llm
 from extractor.json_utils import JsonFinder
-
-# Хардкод пути по задаче
-TARGET_DIR = Path(r"c:\Users\n.kudrya\Documents\Работа\Ермаковский\КСБ\2026-02-09 (отправка полного комплекта)\Спецификации")
+from main import countdown, safe_generate
 
 FILTER_PROMPT_TEMPLATE = """
-Ты — инженер-сметчик. Твоя задача — проанализировать список оборудования и оставить ТОЛЬКО то, что подлежит ПНР (Пусконаладочным работам).
+Ты — инженер-сметчик. Твоя задача — преобразовать спецификацию в структурированный JSON для ПНР.
 
 ВХОДНЫЕ ДАННЫЕ:
-Имя проекта: {project_name}
-Список:
+Код проекта: {project_code}
+Название: {project_title}
+Объект: {site_title}
+Исходный список:
 {json_data}
 
 ИНСТРУКЦИЯ:
-Верни JSON объект в формате:
+1. Отфильтруй оборудование: оставь только то, что требует ПНР (активное, сложное).
+2. Убери мелочевку (кабели, крепеж, трубы, пассивку).
+3. Сформируй JSON строго по структуре:
+
 {{
-    "project_name": "{project_name}",
-    "source_file": "{filename}",
-    "filtered_equipment": [
-        {{ "pos": "...", "name": "...", "model": "...", "qty": ... }}
+    "project": {{
+        "project_code": "{project_code}",
+        "project_title": "{project_title}",
+        "site_title": "{site_title}",
+        "category": "II"
+    }},
+    "equipment": [
+        {{
+            "name": "...",
+            "model_or_code": "...",
+            "quantity": 1,
+            "vendor": "...",
+            "equipment_type": "other", 
+            "priority": 10
+        }}
     ]
 }}
 
-ПРАВИЛА ФИЛЬТРАЦИИ (ЧТО ОСТАВИТЬ):
-1. Оставляй активное оборудование (коммутаторы, камеры, серверы, ИБП, контроллеры).
-2. Оставляй сложные устройства, требующие настройки или измерений.
+Не добавляй в equipment[] элементы, которые не подвергаются самостоятельным ПНР-операциям и входят в состав монтажного комплекса или кабельных трасс.
+Они не образуют отдельные строки JSON:
 
-ПРАВИЛА ФИЛЬТРАЦИИ (ЧТО УДАЛИТЬ/ВЫБРОСИТЬ):
-1. УДАЛИ Кабельную продукцию (UTP, оптика, силовые кабели).
-2. УДАЛИ Трубы, лотки, короба, гофру, металлорукава.
-3. УДАЛИ Крепеж (гайки, болты, анкеры, стяжки, дюбели).
-4. УДАЛИ Пассивную коммутацию (патч-корды, коннекторы, розетки, пигтейлы), если они не часть активного прибора.
-5. УДАЛИ Материалы (изолента, маркеры).
-6. УДАЛИ Софт и лицензии (если это отдельные позиции без "железа").
+не включать КАБЕЛЬНО-ПРОВОДНИКОВАЯ ПРОДУКЦИЯ:
+• Все виды кабелей (UTP, КПСВВ, ПВСнг, КЭВВ, силовые, сигнальные, питания) - проверяются как часть цепей/участков
+• Провода установочные, гибкие, монтажные
+- замки, и прочее
+
+не включать ТРУБОПРОВОДНАЯ АРМАТУРА И КАБЕЛЬНЫЕ ТРАССЫ:
+• Трубы ПВХ гофрированные с зондом, двустенные трубы ПНД, металлорукава
+• Кабельные каналы ПВХ, короба, лотки
+• Клипсы, скобы, сальники, сальниковые уплотнители, крепежи для труб/каналов
+
+не включать МОНТАЖНЫЕ МАТЕРИАЛЫ:
+• Кабельные стяжки, хомуты, маркеры, этикетки
+• Коннекторы, разъемы (RJ-45, SC, LC и т.п.), патч-корды, соединительные шнуры
+• Клеммники, клеммные блоки, перемычки, DIN-рейки
+• Диоды, резисторы, конденсаторы, электронные компоненты
+• Втулки, шайбы, гайки, болты, саморезы, метизы
+
+не включать КОРПУСА И КРЕПЕЖ:
+• Корпуса, панели, крышки, заглушки, кронштейны, опоры, крепления
+• Анкерные болты, анкеры, держатели, направляющие, органайзеры
+• Уголки, крепления, монтажные пластины
+
+не включать ВСПОМОГАТЕЛЬНОЕ ОБОРУДОВАНИЕ:
+• Блоки питания, если не требуют отдельной проверки по паспорту (входят в состав комплекса)
+• Программное обеспечение, лицензии (не физические устройства)
+• Инструменты, приборы для монтажа (если не подлежат испытаниям как оборудование)
+
+не включать СТАНДАРТНОЕ ЭЛЕКТРООБОРУДОВАНИЕ:
+• Автоматические выключатели, рубильники, УЗО, дифавтоматы (если проверяются как часть цепей)
+• Шины N/PE, шинные системы
+• ВРУ-панели, распределительные коробки (если не имеют собственной методики ПНР)
+
+Исключение: включать только устройства, требующие отдельных ПНР-операций - измерений, проверок, настройки, испытаний, опробования по паспорту/методике производителя.
+
 
 Верни ТОЛЬКО валидный JSON.
 """
@@ -51,12 +92,27 @@ FILTER_PROMPT_TEMPLATE = """
 def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/*?:"<>|]', "_", name).strip()
 
-def extract_project_name(wb: openpyxl.Workbook) -> str:
+def extract_project_data(wb: openpyxl.Workbook, filename_stem: str) -> Dict[str, str]:
+    """Извлекает данные о проекте из штампа или использует имя файла."""
+    data = {
+        "project_code": filename_stem, # Fallback
+        "project_title": "Не указано",
+        "site_title": ""
+    }
+    
     if "Штампы" in wb.sheetnames:
-        val = wb["Штампы"]["P44"].value
-        if val:
-            return str(val).strip()
-    return "Unknown_Project"
+        ws = wb["Штампы"]
+        # P44 - Код проекта
+        if ws["P44"].value and str(ws["P44"].value).strip():
+            data["project_code"] = str(ws["P44"].value).strip()
+        # P46 - Название проекта
+        if ws["P46"].value:
+            data["project_title"] = str(ws["P46"].value).strip()
+        # P49 - Объект (Site)
+        if ws["P49"].value:
+            data["site_title"] = str(ws["P49"].value).strip()
+            
+    return data
 
 def extract_raw_table(wb: openpyxl.Workbook) -> List[Dict[str, Any]]:
     if "Ввод данных" not in wb.sheetnames:
@@ -88,6 +144,8 @@ def extract_raw_table(wb: openpyxl.Workbook) -> List[Dict[str, Any]]:
                 "pos": str(row[0]) if row[0] else "",
                 "name": str(row[1]).strip(),
                 "model": str(row[2]).strip() if len(row) > 2 and row[2] else "",
+                "code": str(row[3]).strip() if len(row) > 3 and row[3] else "",
+                "vendor": str(row[4]).strip() if len(row) > 4 and row[4] else "",
                 "qty": row[6] if len(row) > 6 and row[6] else 0
             }
             # Пропускаем явные заголовки разделов (где нет количества)
@@ -100,47 +158,102 @@ def extract_raw_table(wb: openpyxl.Workbook) -> List[Dict[str, Any]]:
             
     return data
 
-def process_file(xlsx_path: Path, cfg: Config, llm):
+def process_spec_text(
+    source_name: str,
+    full_text: str,
+    cfg: Config,
+) -> bool:
+    """Обработка спецификации из сырого текста (PDF)."""
+    logger.info(f"--- Препроцессинг текста (PDF): {source_name} ---")
+    
+    # Пытаемся извлечь имя проекта из текста регуляркой или используем имя файла
+    # (Упрощенно берем имя файла, так как парсинг штампа из текста PDF сложнее)
+    project_code = Path(source_name).stem
+    
+    cfg.preprocess_output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = cfg.preprocess_output_dir / f"{sanitize_filename(project_code)}.json"
+
+    if out_path.exists():
+        logger.info(f"⏩ Файл уже существует, пропуск: {out_path.name}")
+        return False
+
+    # Формируем промпт. 
+    # Т.к. у нас нет структурированной таблицы, просим LLM саму распарсить текст.
+    prompt = FILTER_PROMPT_TEMPLATE.format(
+        project_code=project_code,
+        project_title="Из PDF",
+        site_title="Из PDF",
+        json_data=f"RAW PDF TEXT:\n{full_text}" # Подсовываем текст вместо JSON
+    )
+
+    logger.info("Фильтрация через Gemini...")
+    response = safe_generate(cfg, prompt)
+    
+    clean_json_str = JsonFinder.extract_first_json(response)
+    if not clean_json_str:
+        logger.error("LLM не вернула JSON")
+        return True
+
+    try:
+        parsed = json.loads(clean_json_str)
+        # Принудительно ставим код проекта, если LLM не нашла
+        if parsed.get("project", {}).get("project_code") in [None, "", "Unknown"]:
+             parsed.setdefault("project", {})["project_code"] = project_code
+
+        out_path.write_text(json.dumps(parsed, ensure_ascii=False, indent=2), encoding="utf-8")
+        logger.success(f"Сохранен очищенный JSON: {out_path.name}")
+    except Exception as e:
+        logger.error(f"Ошибка сохранения JSON: {e}")
+        
+    return True
+
+def process_file(xlsx_path: Path, cfg: Config) -> bool:
     logger.info(f"--- Препроцессинг: {xlsx_path.name} ---")
     
     try:
         wb = openpyxl.load_workbook(xlsx_path, data_only=True)
     except Exception as e:
         logger.error(f"Ошибка открытия XLSX: {e}")
-        return
+        return False
 
-    project_name = extract_project_name(wb)
+    project_data = extract_project_data(wb, xlsx_path.stem)
+
+    # Проверка: если выходной JSON уже есть, пропускаем запрос к LLM
+    safe_name = sanitize_filename(project_data["project_code"])
+    cfg.preprocess_output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = cfg.preprocess_output_dir / f"{safe_name}.json"
+
+    # if out_path.exists():
+    #     logger.info(f"⏩ Файл уже существует, пропуск: {out_path.name}")
+    #     return False
+
     raw_items = extract_raw_table(wb)
     
     if not raw_items:
         logger.warning(f"Пустая таблица в {xlsx_path.name}")
-        return
+        return False
 
-    logger.info(f"Проект: {project_name}, Позиций: {len(raw_items)}")
+    logger.info(f"Проект: {project_data['project_code']}, Позиций: {len(raw_items)}")
 
     # Формируем промпт
     json_str = json.dumps(raw_items, ensure_ascii=False, indent=2)
     prompt = FILTER_PROMPT_TEMPLATE.format(
-        project_name=project_name,
-        json_data=json_str,
-        filename=xlsx_path.name
+        project_code=project_data["project_code"],
+        project_title=project_data["project_title"],
+        site_title=project_data["site_title"],
+        json_data=json_str
     )
 
     # Запрос к LLM
     logger.info("Фильтрация через Gemini...")
-    response = llm.generate(prompt)
+    response = safe_generate(cfg, prompt)
     
     clean_json_str = JsonFinder.extract_first_json(response)
     if not clean_json_str:
         logger.error("LLM не вернула JSON")
-        return
+        return True
 
-    # Сохранение
-    safe_name = sanitize_filename(project_name)
-    if safe_name == "Unknown_Project":
-        safe_name = xlsx_path.stem
-
-    out_path = xlsx_path.parent / f"{safe_name}.json"
+    # Сохранение (путь out_path уже определен выше)
     
     try:
         parsed = json.loads(clean_json_str)
@@ -148,19 +261,25 @@ def process_file(xlsx_path: Path, cfg: Config, llm):
         logger.success(f"Сохранен очищенный JSON: {out_path.name}")
     except Exception as e:
         logger.error(f"Ошибка сохранения JSON: {e}")
+        
+    return True
 
 def main():
     cfg = Config.load()
     cfg.use_llm = True # Обязательно для фильтрации
-    llm = create_llm(cfg)
-    
-    files = list(TARGET_DIR.glob("*.xlsx"))
-    logger.info(f"Найдено файлов: {len(files)}")
+
+    # Переключаем на младшую модель для ускорения и экономии
+    # (gemini-2.3-flash-lite пока нет, используем актуальную 2.0 Flash Lite)
+    cfg.gemini_model = "gemini-2.0-flash-lite-preview-02-05"
+
+    files = list(cfg.preprocess_input_dir.glob("*.xlsx"))
+    logger.info(f"Найдено файлов: {len(files)} в {cfg.preprocess_input_dir}")
     
     for f in files:
         if f.name.startswith("~$"): continue
-        process_file(f, cfg, llm)
-        time.sleep(2)
+
+        if process_file(f, cfg):
+            countdown(120, "Пауза (смена ключа)")
 
 if __name__ == "__main__":
     main()

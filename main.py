@@ -1,12 +1,14 @@
 # main.py
+"""Compatibility pipeline. Preferred entrypoint is run_auto_pipeline.py."""
 from __future__ import annotations
 
 """Entry point for XLSX -> JSON -> PNR generation pipeline."""
 
 import json
 import time
+import sys
 from pathlib import Path
-from typing import Mapping, Optional, Tuple
+from typing import Mapping, Optional, Tuple, Any
 
 from loguru import logger
 
@@ -22,14 +24,66 @@ CABLES_JSON_NAME = "cables_parsed.json"
 VALIDATED_JSON_NAME = "validated.json"
 
 
+def safe_generate(cfg: Config, prompt: str) -> str:
+    """
+    Generates text using LLM with robust error handling and API key rotation.
+    If all keys are exhausted (429/Quota), sleeps for 1 hour and retries.
+    """
+    # Если это не Gemini или нет списка ключей, работаем по-старому (одна попытка)
+    if cfg.service.lower() != "gemini" or not cfg.gemini_api_keys:
+        llm = create_llm(cfg)
+        return llm.generate(prompt)
+
+    keys = cfg.gemini_api_keys
+    current_key_idx = 0
+    
+    # Пытаемся начать с текущего ключа, если он есть в списке
+    if cfg.gemini_api_key in keys:
+        current_key_idx = keys.index(cfg.gemini_api_key)
+
+    attempts = 0
+    
+    while True:
+        current_key = keys[current_key_idx]
+        # Настраиваем конфиг на конкретный ключ для фабрики
+        cfg.gemini_api_key = current_key
+        # Принудительно оставляем только текущий ключ в списке, чтобы GeminiLLM не ротировал их сам
+        cfg.gemini_api_keys = [current_key]
+        
+        try:
+            llm = create_llm(cfg)
+            return llm.generate(prompt)
+        except Exception as e:
+            error_msg = str(e)
+            # Проверяем, связана ли ошибка с квотой (429)
+            if "429" in error_msg or "Quota" in error_msg or "Resource" in error_msg:
+                logger.warning(f"⚠️ Ключ ...{current_key[-6:]} исчерпан! Переключаюсь на следующий...")
+                current_key_idx = (current_key_idx + 1) % len(keys)
+                attempts += 1
+                
+                # Если прошли полный круг по ключам
+                if attempts > 0 and attempts % len(keys) == 0:
+                    logger.error("🛑 Все ключи исчерпаны! Спим 1 час...")
+                    countdown(3600, "Ожидание квоты")
+                    # После сна продолжаем с следующего ключа (или того же)
+                else:
+                    time.sleep(1)  # Короткая пауза перед сменой
+                continue
+            else:
+                # Если ошибка другая (например, нет интернета), то нет смысла менять ключ
+                logger.error(f"❌ AI Critical Error: {e}")
+                return ""  # Возвращаем пустую строку как признак ошибки
+
+
 def countdown(seconds: int, label: str) -> None:
     """Simple console countdown to throttle/sequence processing."""
     if seconds <= 0:
         return
     for i in range(seconds, 0, -1):
-        print(f"\r{label} {i} сек...", end="", flush=True)
+        sys.stdout.write(f"\r{label} {i} сек...")
+        sys.stdout.flush()
         time.sleep(1)
-    print()
+    sys.stdout.write("\r" + " " * (len(label) + 10) + "\r")  # Очистка строки
 
 
 def collect_full_text(sheets: Mapping[str, list[str]]) -> str:
@@ -98,7 +152,7 @@ def normalize_and_write_json(out_path: Path, json_text: str, *, debug_dump_path:
 def generate_validated_json_via_llm(
     out_dir: Path,
     prompt_builder: PromptBuilder,
-    llm,
+    cfg: Config,
     full_text: str,
     source_filename: str,
 ) -> Optional[Path]:
@@ -106,7 +160,7 @@ def generate_validated_json_via_llm(
     prompt = prompt_builder.build(full_text, source_filename)
     (out_dir / "used_prompt.txt").write_text(prompt, encoding="utf-8")
 
-    raw_response = llm.generate(prompt)
+    raw_response = safe_generate(cfg, prompt)
 
     extracted = JsonFinder.extract_first_json(raw_response)
     if not extracted:
@@ -195,38 +249,46 @@ def merge_cables_if_present(validated_path: Path, out_dir: Path) -> bool:
         logger.exception("❌ Ошибка слияния JSON")
         return False
 
-def process_xlsx_file(
+def process_input_file(
     cfg: Config,
-    xlsx_path: Path,
+    file_path: Path,
     extractor: ExcelTextExtractor,
     prompt_builder: PromptBuilder,
-    llm,
 ) -> None:
-    """Processes a single XLSX into validated JSON and rendered documents."""
-    logger.info(f"--- Обработка {xlsx_path.name} ---")
+    """Processes a single file (XLSX or JSON) into validated JSON and rendered documents."""
+    logger.info(f"--- Обработка {file_path.name} ---")
 
-    out_dir = cfg.output_dir / xlsx_path.stem
+    out_dir = cfg.output_dir / file_path.stem
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if cfg.use_llm:
-        sheets = extractor.extract(xlsx_path)
-        if not sheets:
-            logger.warning("Нет данных в файле.")
-            return
-
-        full_text = collect_full_text(sheets)
-        save_extraction_artifacts(out_dir, full_text, sheets)
-
-        if llm is None:
-            logger.error("cfg.use_llm=True, но LLM не инициализирован")
-            return
+        full_text = ""
+        
+        if file_path.suffix.lower() == ".xlsx":
+            sheets = extractor.extract(file_path)
+            if not sheets:
+                logger.warning("Нет данных в Excel файле.")
+                return
+            full_text = collect_full_text(sheets)
+            save_extraction_artifacts(out_dir, full_text, sheets)
+            
+        elif file_path.suffix.lower() == ".json":
+            # Если на вход пришел JSON (результат препроцессинга), используем его как контекст
+            try:
+                raw_json = file_path.read_text(encoding="utf-8")
+                # Можно валидировать, что это JSON, но LLM разберется
+                full_text = f"PRE-FILTERED DATA SOURCE: {file_path.name}\n\n{raw_json}"
+                (out_dir / "source_input.txt").write_text(full_text, encoding="utf-8")
+            except Exception as e:
+                logger.error(f"Ошибка чтения входного JSON: {e}")
+                return
 
         validated_path = generate_validated_json_via_llm(
             out_dir=out_dir,
             prompt_builder=prompt_builder,
-            llm=llm,
+            cfg=cfg,
             full_text=full_text,
-            source_filename=xlsx_path.name,
+            source_filename=file_path.name,
         )
         if not validated_path:
             return
@@ -240,7 +302,7 @@ def process_xlsx_file(
     logger.info(f"→ Генерация ПНР для {out_dir.name}...")
     render_pnr_for_object(out_dir)
 
-
+1
 def main() -> None:
     """Main batch runner for XLSX files in cfg.base_dir."""
     cfg = Config.load()
@@ -251,20 +313,32 @@ def main() -> None:
     extractor = ExcelTextExtractor()
     prompt_builder = PromptBuilder(cfg.prompt_file, cfg.schema_json, cfg.service)
 
-    llm = create_llm(cfg) if cfg.use_llm else None
-
     countdown(cfg.initial_delay_sec, "Старт через")
 
-    xlsx_files = list(cfg.base_dir.glob("*.xlsx"))
-    logger.info(f"Найдено XLSX файлов: {len(xlsx_files)}")
+    # Собираем и XLSX и JSON, но фильтруем служебные JSON
+    all_files = []
+    ignored_names = {CABLES_JSON_NAME, VALIDATED_JSON_NAME, "package.json", "settings.json"}
+    
+    for f in cfg.base_dir.glob("*.*"):
+        if f.name in ignored_names:
+            continue
+        if f.name.endswith(".error.txt"):
+            continue
+        if f.suffix.lower() in [".xlsx", ".json"]:
+            all_files.append(f)
 
-    for xlsx_path in xlsx_files:
-        process_xlsx_file(
+    logger.info(f"Найдено файлов для обработки: {len(all_files)}")
+
+    # Убедимся, что ключи загружены в список для safe_generate
+    if not cfg.gemini_api_keys and cfg.gemini_api_key:
+        cfg.gemini_api_keys = [k.strip() for k in cfg.gemini_api_key.split(",") if k.strip()]
+
+    for file_path in all_files:
+        process_input_file(
             cfg=cfg,
-            xlsx_path=xlsx_path,
+            file_path=file_path,
             extractor=extractor,
             prompt_builder=prompt_builder,
-            llm=llm,
         )
         countdown(cfg.per_file_delay_sec, "Пауза")
 
