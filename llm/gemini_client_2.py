@@ -1,9 +1,9 @@
 # llm/gemini_client_2.py
 from __future__ import annotations
 
-import json
-import google.generativeai as genai
-from google.api_core import exceptions as google_exceptions
+import time
+from google import genai
+from google.genai import types
 from loguru import logger
 from typing import List, Optional
 
@@ -33,21 +33,23 @@ class GeminiLLM(LLMClient):
         self.model_name = model
         self.system_instruction = system_instruction
 
-        self.generation_config = {
-            "temperature": 0.0,
-            "response_mime_type": "application/json",
-        }
-
-        self.safety_settings = {
-            genai.types.HarmCategory.HARM_CATEGORY_HATE_SPEECH: genai.types.HarmBlockThreshold.BLOCK_NONE,
-            genai.types.HarmCategory.HARM_CATEGORY_HARASSMENT: genai.types.HarmBlockThreshold.BLOCK_NONE,
-            genai.types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: genai.types.HarmBlockThreshold.BLOCK_NONE,
-            genai.types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: genai.types.HarmBlockThreshold.BLOCK_NONE,
-        }
+        # Конфигурация для нового SDK (google-genai)
+        self.config = types.GenerateContentConfig(
+            temperature=0.0,
+            response_mime_type="application/json",
+            system_instruction=self.system_instruction,
+            safety_settings=[
+                types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="BLOCK_NONE"),
+                types.SafetySetting(category="HARM_CATEGORY_HARASSMENT", threshold="BLOCK_NONE"),
+                types.SafetySetting(category="HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold="BLOCK_NONE"),
+                types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="BLOCK_NONE"),
+            ]
+        )
 
         # Модель создаём “лениво” после configure(api_key=...),
         # иначе она “прилипнет” к первому ключу.
-        self._model: Optional[genai.GenerativeModel] = None
+        # В новом SDK клиент хранит ключ.
+        self._client: Optional[genai.Client] = None
         self._configured_key: Optional[str] = None
 
     def _next_key(self) -> str:
@@ -56,16 +58,11 @@ class GeminiLLM(LLMClient):
         return key
 
     def _ensure_client_for_key(self, api_key: str) -> None:
-        if self._configured_key == api_key and self._model is not None:
+        if self._configured_key == api_key and self._client is not None:
             return
 
-        genai.configure(api_key=api_key)
-        self._model = genai.GenerativeModel(
-            model_name=self.model_name,
-            generation_config=self.generation_config,
-            system_instruction=self.system_instruction,
-            safety_settings=self.safety_settings,
-        )
+        # Инициализация клиента нового SDK
+        self._client = genai.Client(api_key=api_key)
         self._configured_key = api_key
 
     def generate(self, prompt: str) -> str:
@@ -79,44 +76,59 @@ class GeminiLLM(LLMClient):
             try:
                 self._ensure_client_for_key(api_key)
 
-                resp = self._model.generate_content(prompt)
+                resp = self._client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=self.config
+                )
 
-                if resp.prompt_feedback and resp.prompt_feedback.block_reason:
-                    logger.warning(f"[Gemini] Request blocked: {resp.prompt_feedback.block_reason}")
+                if not resp.text:
+                    logger.warning(f"[Gemini] Empty response or blocked.")
                     return "{}"
 
                 return resp.text
 
-            except (google_exceptions.ResourceExhausted, google_exceptions.TooManyRequests) as e:
-                # квота/429 — переключаем ключ
-                last_error = e
-                logger.warning(f"[Gemini] Rate limit/quota on key#{attempt+1}/{len(self.api_keys)}: {e}. Switching key...")
-                continue
-
-            except (google_exceptions.ServiceUnavailable, google_exceptions.DeadlineExceeded) as e:
-                # временные — тоже можно перебрать ключи
-                last_error = e
-                logger.warning(f"[Gemini] Temporary error on key#{attempt+1}/{len(self.api_keys)}: {e}. Switching key...")
-                continue
-
-            except google_exceptions.GoogleAPICallError as e:
-                # остальные API ошибки — обычно смысла перебирать ключи меньше,
-                # но можно попробовать ещё 1 ключ (оставим как есть: перебор продолжится).
-                last_error = e
-                logger.error(f"[Gemini] API error on key#{attempt+1}/{len(self.api_keys)}: {e}")
-                continue
-
-            except ValueError as e:
-                # например, resp.text недоступен из-за блокировок
-                logger.error(f"[Gemini] Response blocked or invalid: {e}")
-                return "{}"
-
             except Exception as e:
+                # Обработка ошибок нового SDK (и общих)
+                err_msg = str(e)
+
+                # Невалидный/отозванный ключ - просто переключаемся на следующий
+                if (
+                    "API_KEY_INVALID" in err_msg
+                    or "API Key not found" in err_msg
+                    or "Please pass a valid API key" in err_msg
+                    or "INVALID_ARGUMENT" in err_msg and "API key" in err_msg.lower()
+                ):
+                    last_error = e
+                    logger.warning(
+                        f"[Gemini] Invalid API key on key#{attempt+1}/{len(self.api_keys)}. Switching key..."
+                    )
+                    continue
+                
+                # 429/403/Quota - переключаем ключ
+                if "429" in err_msg or "403" in err_msg or "Quota" in err_msg or "Resource" in err_msg:
+                    last_error = e
+                    logger.warning(f"[Gemini] Rate limit/quota on key#{attempt+1}/{len(self.api_keys)}: {e}. Switching key...")
+                    continue
+                
+                # 503/500/Overloaded - ждем и переключаем
+                if "503" in err_msg or "500" in err_msg or "Overloaded" in err_msg or "high demand" in err_msg:
+                    last_error = e
+                    logger.warning(f"[Gemini] Server overloaded (503) on key#{attempt+1}/{len(self.api_keys)}. Waiting 5s before switch...")
+                    time.sleep(5)
+                    continue
+                
                 last_error = e
                 logger.exception(f"[Gemini] Unexpected error on key#{attempt+1}/{len(self.api_keys)}: {e}")
                 continue
 
         # если все ключи “упали”
         if last_error:
+            if (
+                "API_KEY_INVALID" in str(last_error)
+                or "API Key not found" in str(last_error)
+                or "Please pass a valid API key" in str(last_error)
+            ):
+                raise RuntimeError("Все Gemini API ключи недействительны или отозваны. Обнови GEMINI_API_KEYS в .env.")
             raise last_error
         return "{}"

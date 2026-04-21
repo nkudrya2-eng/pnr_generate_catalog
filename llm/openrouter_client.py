@@ -11,18 +11,24 @@ class OpenRouterLLM(LLMClient):
         self.api_key = api_key
         self.url = f"{base_url}/chat/completions"
 
-    def generate(self, prompt: str) -> str:
+    def generate(
+        self,
+        prompt: str,
+        response_format: dict | None = None,
+        system_message: str | None = None,
+    ) -> str:
         logger.info(f"[OpenRouter] model={self.model}")
 
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": "Отвечай только JSON."},
+                {"role": "system", "content": system_message or "Отвечай только JSON."},
                 {"role": "user", "content": prompt}
             ],
-            "response_format": {"type": "json_object"},
             "temperature": 0
         }
+        if response_format is not None:
+            payload["response_format"] = response_format
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",

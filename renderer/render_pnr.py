@@ -72,17 +72,8 @@ def render_pnr_for_object(object_dir: Path):
         pass
 
     # ===========================================================
-    # 4) Рендер ПМИ (PMI): только плейсхолдеры, без таблиц, без PDF
+    # 4) Рендер ПМИ (PMI): временно отключен
     # ===========================================================
-    if config.pmi_template:
-        tpl_pmi = DocxTemplate(config.pmi_template)
-        tpl_pmi.render(ctx)
-
-        out_pmi = object_dir / f"{folder_name}-ПМИ.docx"
-        tpl_pmi.save(out_pmi)
-
-        print(f"[OK] PMI DOCX saved → {out_pmi}")
-    else:
-        print("[WARN] config.pmi_template не задан → PMI не создан.")
+    print("[INFO] Генерация ПМИ временно отключена.")
 
     return pdf_path
