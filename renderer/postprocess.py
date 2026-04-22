@@ -2,12 +2,17 @@
 import time
 from pathlib import Path
 
-def update_fields_and_save_pdf(docx_path: Path, pdf_path: Path):
+def update_fields_and_save_pdf(docx_path: Path, pdf_path: Path, *, wait_after_close: bool = True):
     """
     Обновляет поля Word и конвертирует DOCX → PDF через Win32 Word API.
     Работает ТОЛЬКО на Windows.
     """
-    import win32com.client
+    try:
+        import win32com.client
+    except ImportError:
+        print(f"[ERROR] Библиотека pywin32 не установлена. PDF не будет создан для {docx_path.name}")
+        print("Пожалуйста, выполните: pip install pywin32")
+        return
 
     word = win32com.client.DispatchEx("Word.Application")
     word.Visible = False
@@ -27,5 +32,6 @@ def update_fields_and_save_pdf(docx_path: Path, pdf_path: Path):
         print(f"[ERROR] При конвертации {docx_path.name}: {e}")
     finally:
         word.Quit()
-        # иногда win32com успевает не освободить процесс → задержка
-        time.sleep(0.5)
+        if wait_after_close:
+            # иногда win32com успевает не освободить процесс → задержка
+            time.sleep(0.5)

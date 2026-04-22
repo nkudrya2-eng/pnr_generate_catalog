@@ -3,7 +3,6 @@
 from pathlib import Path
 from docxtpl import DocxTemplate
 from docx import Document
-import time
 
 from renderer.config import config
 from renderer.context_builder import build_context
@@ -18,7 +17,7 @@ from renderer.fill_tables.fill_cable_journal_basic import fill_cable_journal_bas
 from renderer.fill_tables.fill_optical_fibers import fill_optical_fibers
 
 
-def render_pnr_for_object(object_dir: Path):
+def render_pnr_for_object(object_dir: Path, *, fast_mode: bool = False):
     """Generates PNR/PMI documents for a single object output directory."""
     json_path = object_dir / "validated_merged.json"
     if not json_path.exists():
@@ -31,6 +30,7 @@ def render_pnr_for_object(object_dir: Path):
     # ===========================================================
     # 1) Рендер ПНР (docxtpl)
     # ===========================================================
+    print(f"[INFO] PNR template → {config.pnr_template}")
     tpl = DocxTemplate(config.pnr_template)
     tpl.render(ctx)
 
@@ -61,7 +61,7 @@ def render_pnr_for_object(object_dir: Path):
     # 3) PDF ПНР (с обновлением полей)
     # ===========================================================
     pdf_path = object_dir / f"{folder_name}-ПНР.pdf"
-    update_fields_and_save_pdf(out_pnr_docx, pdf_path)
+    update_fields_and_save_pdf(out_pnr_docx, pdf_path, wait_after_close=not fast_mode)
 
     print(f"[OK] PNR PDF saved → {pdf_path}")
 

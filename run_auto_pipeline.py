@@ -54,9 +54,9 @@ SCRIPT_ACTION = "render"  # full / render / skip  <-----full = полный ци
 SCRIPT_INTERACTIVE = False  # True / False  <-----спрашивать действие/страницы вручную в консоли
 SCRIPT_MOVE_SOURCE_FILES = True  # True / False  <-----перемещать исходные файлы в Processed после успешной обработки
 SCRIPT_QUEUE_STRATEGY = "size_asc"  # name / size_asc / size_desc / mtime  <-----порядок обработки файлов
-SCRIPT_REBUILD_NO_LLM = False  # True / False  <-----пересобрать результат без запросов к LLM из существующих JSON
+SCRIPT_REBUILD_NO_LLM = True  # True / False  <-----пересобрать результат без запросов к LLM из существующих JSON
 SCRIPT_REASK_CABLES = False  # True / False  <-----повторно спросить только кабельный журнал
-SCRIPT_SKIP_CABLES = False  # True / False  <-----полностью отключить поиск и опрос кабельного журнала
+SCRIPT_SKIP_CABLES = True  # True / False  <-----полностью отключить поиск и опрос кабельного журнала
 
 # SCRIPT_LLM_PROVIDER = "openrouter"  # gemini / openrouter / ollama
 # SCRIPT_MODEL_EQUIPMENT = "openrouter/elephant-alpha"
@@ -84,7 +84,7 @@ SCRIPT_LLM_BACKOFF_SEC = 3.0  # <-----начальная пауза перед �
 SCRIPT_LLM_BACKOFF_MULTIPLIER = 1.8  # <-----во сколько раз увеличивать паузу ретрая
 SCRIPT_USE_FIRST_START_DELAY = False  # True / False  <-----ждать первого запуска по времени ниже
 SCRIPT_FIRST_START_TZ = "Asia/Yakutsk"  # <-----таймзона первого отложенного запуска
-SCRIPT_FIRST_START_HOUR = 6  # <-----час первого отложенного запуска
+SCRIPT_FIRST_START_HOUR = 2  # <-----час первого отложенного запуска
 SCRIPT_FIRST_START_MINUTE = 0  # <-----минута первого отложенного запуска
 JOURNAL_DIR_NAME = "_journal"
 JOURNAL_CSV_NAME = "pipeline_runs.csv"
@@ -1469,10 +1469,10 @@ def process_source_file(source_path: Path, settings: PipelineSettings, options: 
                 label="validated",
             )
             if cached_render_validated is None or not validated_has_required_calc_rows(cached_render_validated):
-                logger.warning("validated.json поврежден или calc_4_1 пуста. Переключаю render на полный LLM-прогон.")
-                issues.append("validated: calc_4_1 пуста или отсутствует, запущен полный перепрогон.")
-                action = "full"
-                selected_action = action
+                status = "render_error"
+                issues.append("validated: calc_4_1 пуста или отсутствует, render выполнен не может быть.")
+                logger.error("validated.json поврежден или calc_4_1 пуста. В режиме render LLM-прогон не запускается.")
+                return
 
         if action == "skip":
             status = "skipped"
@@ -1482,7 +1482,7 @@ def process_source_file(source_path: Path, settings: PipelineSettings, options: 
         if action == "render":
             logger.info(f"Запуск ТОЛЬКО РЕНДЕРА для {source_path.name}")
             try:
-                render_pnr_for_object(out_dir)
+                render_pnr_for_object(out_dir, fast_mode=True)
                 logger.success(f"Готово: {project_name}")
                 if settings.move_source_files:
                     move_file_to(source_path, settings.processed_dir)
