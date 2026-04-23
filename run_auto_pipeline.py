@@ -50,13 +50,13 @@ USE_SCRIPT_RUN_SETTINGS = True  # True / False  <-----использовать �
 SCRIPT_MODE = "once"  # once / file  <-----once = обработать всю папку и завершиться, file = обработать только SCRIPT_FILES
 SCRIPT_FILES: list[str] = []  # для mode=file, например [r"c:\temp\3\pdf\input.pdf"]
 
-SCRIPT_ACTION = "render"  # full / render / skip  <-----full = полный цикл, render = только рендер из готового JSON, skip = пропустить файл
+SCRIPT_ACTION = "full"  # full / render / skip  <-----full = полный цикл, render = только рендер из готового JSON, skip = пропустить файл
 SCRIPT_INTERACTIVE = False  # True / False  <-----спрашивать действие/страницы вручную в консоли
 SCRIPT_MOVE_SOURCE_FILES = True  # True / False  <-----перемещать исходные файлы в Processed после успешной обработки
 SCRIPT_QUEUE_STRATEGY = "size_asc"  # name / size_asc / size_desc / mtime  <-----порядок обработки файлов
 SCRIPT_REBUILD_NO_LLM = True  # True / False  <-----пересобрать результат без запросов к LLM из существующих JSON
-SCRIPT_REASK_CABLES = False  # True / False  <-----повторно спросить только кабельный журнал
-SCRIPT_SKIP_CABLES = True  # True / False  <-----полностью отключить поиск и опрос кабельного журнала
+SCRIPT_REASK_CABLES = True  # True / False  <-----повторно спросить только кабельный журнал
+SCRIPT_SKIP_CABLES = False  # True / False  <-----полностью отключить поиск и опрос кабельного журнала
 
 # SCRIPT_LLM_PROVIDER = "openrouter"  # gemini / openrouter / ollama
 # SCRIPT_MODEL_EQUIPMENT = "openrouter/elephant-alpha"
@@ -1225,6 +1225,21 @@ def load_source_sections(file_path: Path) -> tuple[str, str, str, str]:
 
     if suffix == ".pdf":
         full_text, spec_text, cable_text = extract_smart_sections(file_path)
+        if full_text and not spec_text.strip():
+            spec_text = extract_section_text(
+                full_text,
+                ["спецификация", "пецификация", "specification", "specifications"],
+            )
+        if full_text and not cable_text.strip():
+            cable_text = extract_section_text(
+                full_text,
+                ["кабельный журнал", "кабельный", "cable schedule", "cable journal"],
+            )
+            if cable_text.strip() == full_text.strip():
+                logger.warning(
+                    f"{file_path.name}: авто-поиск кабельного раздела не дал отдельный диапазон. "
+                    "Для этапа кабелей будет использован полный PDF-текст."
+                )
         first_page = get_first_page_text(file_path)
         return full_text, spec_text, cable_text, first_page
 

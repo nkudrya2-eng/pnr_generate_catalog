@@ -1,0 +1,13 @@
+docxtpl
+google-genai
+google-generativeai
+httpx
+jsonschema
+loguru
+ollama
+openpyxl
+pandas
+pdfplumber
+pypdf
+python-docx
+pywin32; platform_system == "Windows"

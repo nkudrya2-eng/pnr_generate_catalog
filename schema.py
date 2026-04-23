@@ -39,9 +39,9 @@ JSON_SCHEMA = {
             "properties": {
                 "project_code": {"type": "string", "minLength": 1},
                 "project_title": {"type": "string", "minLength": 1},
-                "site_title": {"type": "string"},
-                "designer": {"type": "string"},
-                "customer": {"type": "string"},
+                "site_title": {"type": ["string", "null"]},
+                "designer": {"type": ["string", "null"]},
+                "customer": {"type": ["string", "null"]},
                 "executor": {"type": "string", "default": "ООО «Азимут»"},
                 "category": {"type": "string", "enum": ["I", "II", "III"], "default": "II"}
             },
@@ -59,7 +59,8 @@ JSON_SCHEMA = {
                         "din_panel", "ground_busbar", "breaker", "socket_din",
                         "other", "cctv", "cabinet", "cable_management",
                         "access_control", "computer", "ntp-clock", "vms_server", "license", "camera", "nvr", "dvr",
-                        "arm_workstation", "video_wall", "outdoor_cabinet", "media_converter", "wireless_ap", "storage"
+                        "arm_workstation", "video_wall", "outdoor_cabinet", "media_converter", "wireless_ap", "storage",
+                        "power_supply", "aps", "detector"
                     ]),
                     "priority": {"type": "integer", "minimum": 1, "maximum": 40},
                     "vendor": {"type": "string"},

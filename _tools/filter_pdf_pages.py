@@ -11,7 +11,8 @@ except ImportError:
 
 # Путь к папке с документами
 TARGET_DIR = Path(r"c:\Users\n.kudrya\Documents\Работа\Ермаковский\КСБ\2026-02-09 (отправка полного комплекта)")
-SEARCH_PHRASE = "Кабельный журнал"
+START_MARKER = "Кабельный журнал"
+END_MARKER = "Cпецификация оборудования"
 
 
 def filter_pdf_file(file_path: Path):
@@ -20,23 +21,37 @@ def filter_pdf_file(file_path: Path):
     try:
         reader = PdfReader(file_path)
         writer = PdfWriter()
-        pages_kept = 0
         total_pages = len(reader.pages)
 
-        for page in reader.pages:
-            text = page.extract_text()
-            # Проверяем наличие фразы (регистрозависимо или нет — здесь ищем точное совпадение)
-            if text and SEARCH_PHRASE in text:
-                writer.add_page(page)
-                pages_kept += 1
+        start_idx = -1
+        end_idx = -1
 
-        if pages_kept == 0:
-            print(f"  ⚠️ Фраза '{SEARCH_PHRASE}' не найдена. Файл пропущен.")
+        # 1. Ищем начало: "Кабельный журнал" (пропускаем первую страницу)
+        for i in range(1, total_pages):
+            text = reader.pages[i].extract_text() or ""
+            if START_MARKER in text:
+                start_idx = i
+                break
+        
+        if start_idx == -1:
+            print(f"  ⚠️ Маркер начала '{START_MARKER}' не найден.")
             return
 
-        if pages_kept == total_pages:
-            print(f"  ℹ️ Все страницы содержат искомую фразу. Копия не создавалась.")
-            return
+        # 2. Ищем конец: "Спецификация материалов" (удаляем её и всё после)
+        for i in range(start_idx, total_pages):
+            text = reader.pages[i].extract_text() or ""
+            if END_MARKER in text:
+                end_idx = i
+                break
+        
+        # Если конец не найден, берем до конца файла
+        if end_idx == -1:
+            end_idx = total_pages
+
+        pages_kept = 0
+        for i in range(start_idx, end_idx):
+            writer.add_page(reader.pages[i])
+            pages_kept += 1
 
         # Сохраняем в новый файл, чтобы не повредить оригинал
         output_path = file_path.with_name(f"{file_path.stem}_filtered.pdf")
@@ -44,7 +59,7 @@ def filter_pdf_file(file_path: Path):
         with open(output_path, "wb") as f:
             writer.write(f)
 
-        print(f"  ✅ Сохранено страниц: {pages_kept} из {total_pages}. Файл: {output_path.name}")
+        print(f"  ✅ Сохранено страниц: {pages_kept}. Диапазон: {start_idx+1}-{end_idx}. Файл: {output_path.name}")
 
     except Exception as e:
         print(f"  ❌ Ошибка при чтении файла: {e}")
